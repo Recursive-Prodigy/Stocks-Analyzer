@@ -53,6 +53,8 @@ def run_market_scan(
         fx_pair = market_cfg.get("fx_pair", "USDINR=X")
         min_price = 2.0
 
+    raw_catalog_count = len(tickers)
+
     conn = init_db()
     bundle = download_bulk_ohlcv(tickers, market_cfg["benchmark"], fx_pair)
     feat = extract_features(
@@ -85,7 +87,9 @@ def run_market_scan(
         "spot_fx": bundle["fx_rate"],
         "bench": market_cfg["benchmark"],
         "bench_chg": feat["benchmark_chg"],
+        "raw_catalog_count": raw_catalog_count,
         "liquid_count": len(feat["stocks"]),
+        "min_price": min_price,
     }
 
 
@@ -244,8 +248,17 @@ def main():
         m1, m2, m3, m4 = st.columns(4)
         m1.metric(f"Benchmark ({data['bench']})", f"{data['bench_chg']:+.2f}%")
         m2.metric("Deployable Capital", f"₹{invest_inr:,.0f}", "Whole-share NSE sizing")
-        m3.metric("Liquid Stocks Scanned", f"{data['liquid_count']}")
+        m3.metric(
+            "Liquid Stocks Scanned",
+            f"{data['liquid_count']:,}",
+            f"of {data['raw_catalog_count']:,} cataloged",
+        )
         m4.metric("Top Candidates Ranked", f"{len(data['ranked'])}")
+        st.caption(
+            f"**Scan Funnel:** `{data['raw_catalog_count']:,}` catalog symbols → "
+            f"`{data['liquid_count']:,}` passed liquidity gate (Price ≥ ₹{data['min_price']:.0f}, Avg Vol ≥ 100K) → "
+            f"`{len(data['ranked'])}` top-scored candidates enriched with news/catalysts."
+        )
     else:
         spot_fx = data["spot_fx"]
         effective_fx = custom_fx if custom_fx > 0 else round(spot_fx * (1 + fx_markup_pct / 100.0), 2)
@@ -261,8 +274,17 @@ def main():
         m1.metric(f"Benchmark ({data['bench']})", f"{data['bench_chg']:+.2f}%")
         m2.metric("Spot USD/INR", f"₹{spot_fx:.2f}", f"+{fx_markup_pct:.2f}% INDmoney est. -> ₹{effective_fx:.2f}")
         m3.metric("Your Capital", f"₹{display_inr:,.0f}", f"${deployable_usd:,.2f} deployable USD")
-        m4.metric("Liquid Stocks Scanned", f"{data['liquid_count']}")
+        m4.metric(
+            "Liquid Stocks Scanned",
+            f"{data['liquid_count']:,}",
+            f"of {data['raw_catalog_count']:,} cataloged",
+        )
         m5.metric("Top Candidates Ranked", f"{len(data['ranked'])}")
+        st.caption(
+            f"**Scan Funnel:** `{data['raw_catalog_count']:,}` catalog symbols → "
+            f"`{data['liquid_count']:,}` passed liquidity gate (Price ≥ ${data['min_price']:.2f}, Avg Vol ≥ 100K) → "
+            f"`{len(data['ranked'])}` top-scored candidates enriched with news/catalysts."
+        )
 
     # --- FILTER & TABLE ---
     ranked_df = pd.DataFrame(data["ranked"])
