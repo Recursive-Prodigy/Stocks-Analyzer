@@ -1,0 +1,11 @@
+market: "US"
+currency: "USD"
+fx_pair: "USDINR=X"
+benchmark: "QQQ"
+test_capital_inr: 3000
+
+universe:
+  scan_mode: "all_indmoney"    # Scans the entire public INDmoney US catalog (no artificial cap)
+  max_universe_size: 0         # 0 = scan ALL stocks found in INDmoney's US catalog
+  top_n_catalysts: 25          # Fetch news, earnings & fundamentals for top 25 technical movers across the whole market
+  min_display_score: 50        # Minimum score to appear in the daily Markdown brief

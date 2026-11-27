@@ -1,0 +1,54 @@
+# config/llm_routing.yaml
+mode: "free_first"     # Options: free_first | local_only | paid_only | offline_only
+timeout_sec: 12
+max_tokens: 180
+
+# Ordered fallback chain for "free_first" mode:
+cascade:
+  # Tier 1: Free Cloud APIs (Zero cost)
+  - name: "gemini-free"
+    provider: "gemini"
+    model: "gemini-3.5-flash-lite"        # Fast, low-cost/free tier workhorse
+    env_key: "GEMINI_API_KEY"
+    tier: "free"
+
+  - name: "openrouter-free"
+    provider: "openai_compat"
+    base_url: "https://openrouter.ai/api/v1"
+    model: "openrouter/free"              # Auto-routes to available zero-cost OpenRouter models
+    env_key: "OPENROUTER_API_KEY"
+    tier: "free"
+
+  # Tier 2: Local LLM Server (Ollama / llama.cpp / LM Studio — ₹0, offline-capable)
+  - name: "local-ollama"
+    provider: "openai_compat"
+    base_url: "http://localhost:11434/v1"
+    model: "qwen2.5:7b"                   # Change to whatever local model you have pulled
+    api_key_literal: "ollama"
+    tier: "local"
+
+  # Tier 3: Paid Cloud APIs (Only touched if free + local both fail & keys are set)
+  - name: "gemini-paid"
+    provider: "gemini"
+    model: "gemini-3.8-flash"             # Strongest workhorse Flash model
+    env_key: "GEMINI_API_KEY"
+    tier: "paid"
+
+  - name: "claude-paid"
+    provider: "anthropic"
+    model: "claude-sonnet-4-5"
+    env_key: "ANTHROPIC_API_KEY"
+    tier: "paid"
+
+  - name: "openrouter-paid"
+    provider: "openai_compat"
+    base_url: "https://openrouter.ai/api/v1"
+    model: "anthropic/claude-3.5-haiku"
+    env_key: "OPENROUTER_API_KEY"
+    tier: "paid"
+
+  # Tier 4: Zero-Dependency Deterministic Fallback (Always succeeds, even with 0 models)
+  - name: "offline-rule-brief"
+    provider: "offline"
+    model: "deterministic-template-v1"
+    tier: "offline"

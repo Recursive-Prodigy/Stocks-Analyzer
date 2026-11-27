@@ -1,0 +1,26 @@
+thresholds:
+  p1_min_score: 60
+  p2_min_score: 40
+  delta_jump_alert: 20
+
+weights:
+  volume_spike: 20        # RelVol >= 1.8x 20-day average
+  earnings_window: 20     # Earnings within +/- 7 days
+  trend_pullback: 15      # Price > 200-DMA AND within +/- 3% of 50-DMA
+  relative_strength: 15   # Outperforming benchmark (QQQ) by >= +1.5% today
+  high_discount: 10       # 15% to 30% below 52-week high
+  fundamental_quality: 10 # Positive YoY revenue growth (> 5%) & sane Forward P/E (< 45)
+  catalyst_news: 10       # Fresh headline matches high-signal catalyst keywords
+
+catalyst_keywords:
+  - "earnings"
+  - "guidance"
+  - "upgrade"
+  - "downgrade"
+  - "acquisition"
+  - "contract"
+  - "sec"
+  - "beat"
+  - "miss"
+  - "ai"
+  - "partnership"

@@ -1,0 +1,23 @@
+# Secrets & local environment
+.env
+*.log
+
+# Runtime caches, SQLite DB & generated reports
+data/
+output/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# PyInstaller build artifacts (distribute via GitHub Releases instead)
+build/
+dist/
+dist_*/
+*.spec
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
