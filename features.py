@@ -11,6 +11,25 @@ def compute_rsi(series: pd.Series, period: int = 14) -> float:
     return float(rsi.iloc[-1]) if not pd.isna(rsi.iloc[-1]) else 50.0
 
 
+def compute_atr(df: pd.DataFrame, period: int = 14) -> float:
+    close = df["Close"]
+    high = df["High"] if "High" in df else close
+    low = df["Low"] if "Low" in df else close
+    prev_close = close.shift(1)
+
+    tr = pd.concat(
+        [
+            (high - low).abs(),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+    val = atr.iloc[-1]
+    return float(val) if not pd.isna(val) else float(close.iloc[-1] * 0.025)
+
+
 def extract_features(
     hist_df: pd.DataFrame,
     tickers: list[str],
@@ -62,6 +81,9 @@ def extract_features(
         high_52w = float(close.max())
         drawdown_52w_pct = ((high_52w - curr_price) / high_52w) * 100
 
+        atr_14 = compute_atr(df, period=14)
+        atr_pct = (atr_14 / curr_price) * 100 if curr_price > 0 else 0.0
+
         features[sym] = {
             "price_usd": round(curr_price, 2),
             "day_chg_pct": round(day_chg_pct, 2),
@@ -71,6 +93,8 @@ def extract_features(
             "rel_vol": round(rel_vol, 2),
             "rsi_14": round(compute_rsi(close), 1),
             "drawdown_52w_pct": round(drawdown_52w_pct, 2),
+            "atr_14": round(atr_14, 2),
+            "atr_pct": round(atr_pct, 2),
         }
 
     return {"benchmark_chg": round(bench_chg, 2), "stocks": features}

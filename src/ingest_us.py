@@ -43,6 +43,21 @@ def init_db() -> sqlite3.Connection:
             PRIMARY KEY (run_date, market, ticker)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS watchlist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            added_date TEXT,
+            market TEXT,
+            ticker TEXT,
+            company TEXT,
+            entry_price REAL,
+            entry_fx REAL,
+            shares REAL,
+            entry_score INTEGER,
+            notes TEXT,
+            UNIQUE(market, ticker)
+        )
+    """)
     conn.commit()
     return conn
 
@@ -145,3 +160,40 @@ def fetch_ticker_catalysts(target_tickers: list[str]) -> dict:
         print("      [i] Yahoo temporarily rate-limited fundamentals crumb; news & technicals kept intact.")
 
     return meta
+
+def add_to_watchlist(
+    conn: sqlite3.Connection,
+    market: str,
+    ticker: str,
+    company: str,
+    entry_price: float,
+    entry_fx: float,
+    shares: float,
+    entry_score: int,
+    notes: str = "",
+) -> None:
+    added_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    conn.execute(
+        """
+        INSERT INTO watchlist (added_date, market, ticker, company, entry_price, entry_fx, shares, entry_score, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(market, ticker) DO UPDATE SET
+            added_date = excluded.added_date,
+            entry_price = excluded.entry_price,
+            entry_fx = excluded.entry_fx,
+            shares = excluded.shares,
+            entry_score = excluded.entry_score,
+            notes = excluded.notes
+        """,
+        (added_date, market, ticker, company, entry_price, entry_fx, shares, entry_score, notes),
+    )
+    conn.commit()
+
+
+def get_watchlist(conn: sqlite3.Connection) -> pd.DataFrame:
+    return pd.read_sql_query("SELECT * FROM watchlist ORDER BY added_date DESC, id DESC", conn)
+
+
+def remove_from_watchlist(conn: sqlite3.Connection, item_id: int) -> None:
+    conn.execute("DELETE FROM watchlist WHERE id = ?", (item_id,))
+    conn.commit()
