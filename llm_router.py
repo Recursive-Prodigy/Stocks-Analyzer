@@ -1,10 +1,11 @@
 import base64
 import json
 import re
+import sqlite3
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from paths import DATA_DIR, ENV_FILE
@@ -29,6 +30,265 @@ def load_project_env(env_path: Path = ENV_FILE) -> dict[str, str]:
 
 MODEL_CACHE_PATH = DATA_DIR / "available_models.json"
 VOICE_CACHE_PATH = DATA_DIR / "available_voices.json"
+TOKEN_DB_PATH = DATA_DIR / "token_ledger.db"
+
+ACTIVE_KEY_VARS = ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY")
+
+# OpenAI complimentary daily token program buckets (resets at 00:00 UTC)
+OPENAI_FREE_250K_MODELS = {
+    "gpt-5.4",
+    "gpt-5.2",
+    "gpt-5.1",
+    "gpt-5",
+    "gpt-4.1",
+    "gpt-4o",
+    "o1",
+    "o3",
+}
+OPENAI_FREE_2500K_MODELS = {
+    "gpt-5.4-mini",
+    "gpt-5.4-nano",
+    "gpt-5-mini",
+    "gpt-5-nano",
+    "gpt-4.1-mini",
+    "gpt-4.1-nano",
+    "gpt-4o-mini",
+    "o3-mini",
+    "o4-mini",
+}
+
+# Approximate per-1M token rates (input $/1M, output $/1M) for local credit tracking
+MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-5.4": (2.50, 15.00),
+    "gpt-5.2": (1.75, 14.00),
+    "gpt-5.1": (1.25, 10.00),
+    "gpt-5": (1.25, 10.00),
+    "gpt-5-mini": (0.25, 2.00),
+    "gpt-5-nano": (0.05, 0.40),
+    "gpt-5.4-mini": (0.75, 4.50),
+    "gpt-5.4-nano": (0.20, 1.25),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "o3": (2.00, 8.00),
+    "o3-mini": (1.10, 4.40),
+    "o4-mini": (1.10, 4.40),
+    "claude-fable-5-2": (8.00, 40.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-opus-4-6": (5.00, 25.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-haiku-4-5": (0.50, 2.50),
+}
+
+
+def classify_openai_free_bucket(model_id: str) -> str | None:
+    """Returns '250k', '2500k', or None if the OpenAI model is not in the daily free pools."""
+    low = model_id.lower().strip()
+    if low in OPENAI_FREE_2500K_MODELS:
+        return "2500k"
+    if low in OPENAI_FREE_250K_MODELS:
+        return "250k"
+    return None
+
+
+def estimate_call_cost_usd(provider: str, model_id: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Estimates USD cost for a single call using closest model rate table."""
+    if provider in ("gemini", "groq", "ollama", "offline"):
+        return 0.0
+    low = model_id.lower().strip()
+    in_rate, out_rate = 0.0, 0.0
+    if low in MODEL_RATES_PER_1M:
+        in_rate, out_rate = MODEL_RATES_PER_1M[low]
+    else:
+        for k, rates in sorted(MODEL_RATES_PER_1M.items(), key=lambda x: len(x[0]), reverse=True):
+            if low.startswith(k):
+                in_rate, out_rate = rates
+                break
+        if in_rate == 0.0 and out_rate == 0.0:
+            if provider == "claude":
+                in_rate, out_rate = (0.10, 0.50) if "haiku" in low else ((4.00, 20.00) if "opus" in low else (2.00, 10.00))
+            elif provider == "openai":
+                in_rate, out_rate = (0.25, 2.00) if ("mini" in low or "nano" in low) else (2.00, 10.00)
+    return round(((prompt_tokens * in_rate) + (completion_tokens * out_rate)) / 1_000_000.0, 6)
+
+
+class TokenLedger:
+    """SQLite telemetry store tracking UTC daily token pools and estimated paid credit burn."""
+
+    def __init__(self, db_path: Path = TOKEN_DB_PATH):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.db_path)
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS token_usage_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc TEXT NOT NULL,
+                    utc_date TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    free_bucket TEXT DEFAULT '',
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    total_tokens INTEGER DEFAULT 0,
+                    est_cost_usd REAL DEFAULT 0.0,
+                    covered_by_free INTEGER DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS provider_budgets (
+                    provider TEXT PRIMARY KEY,
+                    initial_credit_usd REAL DEFAULT 0.0,
+                    reset_ts_utc TEXT NOT NULL
+                )
+            """)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "INSERT OR IGNORE INTO provider_budgets (provider, initial_credit_usd, reset_ts_utc) VALUES ('openai', 10.00, ?)",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO provider_budgets (provider, initial_credit_usd, reset_ts_utc) VALUES ('claude', 9.94, ?)",
+                (now_iso,),
+            )
+            conn.commit()
+
+    def get_openai_utc_usage(self, utc_date_str: str | None = None) -> dict[str, int]:
+        today_utc = utc_date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT free_bucket, COALESCE(SUM(total_tokens), 0) FROM token_usage_log "
+                "WHERE provider = 'openai' AND utc_date = ? GROUP BY free_bucket",
+                (today_utc,),
+            )
+            sums = {row[0]: int(row[1]) for row in cur.fetchall()}
+        return {
+            "250k_used": sums.get("250k", 0),
+            "2500k_used": sums.get("2500k", 0),
+            "utc_date": today_utc,
+        }
+
+    def record_call(
+        self,
+        provider: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        openai_sharing_enabled: bool = True,
+    ) -> None:
+        now_utc = datetime.now(timezone.utc)
+        utc_date = now_utc.strftime("%Y-%m-%d")
+        total_tok = max(0, int(prompt_tokens) + int(completion_tokens))
+        bucket = classify_openai_free_bucket(model) if provider == "openai" else None
+        raw_cost = estimate_call_cost_usd(provider, model, int(prompt_tokens), int(completion_tokens))
+
+        covered = 0
+        billed_cost = raw_cost
+        if provider == "openai" and openai_sharing_enabled and bucket in ("250k", "2500k"):
+            usage_today = self.get_openai_utc_usage(utc_date)
+            if bucket == "250k" and (usage_today["250k_used"] + total_tok) <= 250_000:
+                covered = 1
+                billed_cost = 0.0
+            elif bucket == "2500k" and (usage_today["2500k_used"] + total_tok) <= 2_500_000:
+                covered = 1
+                billed_cost = 0.0
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO token_usage_log (
+                    ts_utc, utc_date, provider, model, free_bucket,
+                    prompt_tokens, completion_tokens, total_tokens, est_cost_usd, covered_by_free
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_utc.isoformat(),
+                    utc_date,
+                    provider,
+                    model,
+                    bucket or "",
+                    int(prompt_tokens),
+                    int(completion_tokens),
+                    total_tok,
+                    round(billed_cost, 6),
+                    covered,
+                ),
+            )
+            conn.commit()
+
+    def set_provider_balance(self, provider: str, current_balance_usd: float) -> None:
+        """Calibrates remaining balance to match your live OpenAI/Anthropic billing page."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO provider_budgets (provider, initial_credit_usd, reset_ts_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(provider) DO UPDATE SET
+                    initial_credit_usd = excluded.initial_credit_usd,
+                    reset_ts_utc = excluded.reset_ts_utc
+                """,
+                (provider, round(float(current_balance_usd), 4), now_iso),
+            )
+            conn.commit()
+
+    def get_dashboard_stats(self) -> dict:
+        now_utc = datetime.now(timezone.utc)
+        today_utc = now_utc.strftime("%Y-%m-%d")
+        next_reset_utc = (now_utc + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        mins_to_reset = max(1, int((next_reset_utc - now_utc).total_seconds() // 60))
+        hrs_rem, mins_rem = divmod(mins_to_reset, 60)
+
+        oai_today = self.get_openai_utc_usage(today_utc)
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT provider, initial_credit_usd, reset_ts_utc FROM provider_budgets")
+            budgets = {r[0]: (float(r[1]), str(r[2])) for r in cur.fetchall()}
+
+            balances: dict[str, dict] = {}
+            for prov in ("openai", "claude"):
+                init_bal, reset_ts = budgets.get(prov, (10.0 if prov == "openai" else 9.94, "1970-01-01T00:00:00+00:00"))
+                cur.execute(
+                    "SELECT COALESCE(SUM(est_cost_usd), 0.0), COALESCE(SUM(total_tokens), 0) "
+                    "FROM token_usage_log WHERE provider = ? AND ts_utc >= ?",
+                    (prov, reset_ts),
+                )
+                spent, tot_toks = cur.fetchone()
+                spent_f = float(spent or 0.0)
+                balances[prov] = {
+                    "starting_usd": round(init_bal, 2),
+                    "spent_usd": round(spent_f, 4),
+                    "remaining_usd": max(0.0, round(init_bal - spent_f, 4)),
+                    "tokens_since_sync": int(tot_toks or 0),
+                }
+
+            cur.execute(
+                "SELECT provider, COALESCE(SUM(total_tokens), 0), COUNT(*) "
+                "FROM token_usage_log WHERE utc_date = ? GROUP BY provider",
+                (today_utc,),
+            )
+            today_by_prov = {r[0]: {"tokens": int(r[1]), "calls": int(r[2])} for r in cur.fetchall()}
+
+        return {
+            "utc_date": today_utc,
+            "reset_in": f"{hrs_rem}h {mins_rem}m (00:00 UTC)",
+            "oai_250k_used": oai_today["250k_used"],
+            "oai_250k_left": max(0, 250_000 - oai_today["250k_used"]),
+            "oai_2500k_used": oai_today["2500k_used"],
+            "oai_2500k_left": max(0, 2_500_000 - oai_today["2500k_used"]),
+            "balances": balances,
+            "today_by_prov": today_by_prov,
+        }
 
 
 class OmniLLMRouter:
@@ -36,7 +296,7 @@ class OmniLLMRouter:
         self,
         mode: str = "free_first",
         forced_model: str | None = None,
-        timeout_sec: int = 18,
+        timeout_sec: int = 22,
         max_tokens: int = 180,
     ):
         self.env = load_project_env(ENV_FILE)
@@ -46,22 +306,61 @@ class OmniLLMRouter:
         self.max_tokens = max_tokens
         raw_ollama = self.env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1").rstrip("/")
         self.ollama_url = raw_ollama if raw_ollama.endswith("/v1") else f"{raw_ollama}/v1"
+        self.ledger = TokenLedger(TOKEN_DB_PATH)
         self.catalog = self._load_or_refresh_catalog(force_refresh=False)
 
     def _get_json(self, url: str, headers: dict | None = None) -> dict:
-        req = urllib.request.Request(url, headers=headers or {}, method="GET")
+        req_headers = {"User-Agent": "Stocks-Analyzer/1.0", **(headers or {})}
+        req = urllib.request.Request(url, headers=req_headers, method="GET")
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _post_json(self, url: str, headers: dict, payload: dict) -> dict:
+    def _post_json(self, url: str, headers: dict, payload: dict, timeout_override: int | None = None) -> dict:
+        req_headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Stocks-Analyzer/1.0",
+            **headers,
+        }
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers},
+            headers=req_headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_override or self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+
+    @staticmethod
+    def _is_rest_text_model(provider: str, mid: str) -> bool:
+        """Filters out TTS (Orpheus), guard/safeguard classifiers, live audio, and legacy endpoints."""
+        low = mid.lower()
+        blocked_tokens = (
+            "live",
+            "embedding",
+            "imagen",
+            "veo",
+            "aqa",
+            "tts",
+            "orpheus",
+            "whisper",
+            "guard",
+            "safeguard",
+            "moderation",
+            "robotics",
+            "computer-use",
+            "deep-research",
+            "vision",
+            "audio",
+            "realtime",
+            "transcribe",
+            "instruct",
+        )
+        if any(bad in low for bad in blocked_tokens):
+            return False
+        if provider == "gemini" and any(old in low for old in ("gemini-2.5", "gemini-2.0", "gemini-1.")):
+            return False
+        return True
 
     @staticmethod
     def _version_sort_key(model_id: str) -> tuple:
@@ -70,15 +369,13 @@ class OmniLLMRouter:
         sub_ver = nums[1] if len(nums) > 1 else 0.0
         low = model_id.lower()
         tier_boost = 0
-        if any(k in low for k in ("lite", "flash", "hydrogen", "sol", "sonnet", "haiku", "luna", "terra", "llama-3.3")):
+        if any(k in low for k in ("reasoning", "allam", "lfm-3", "qwq", "-r1", "ember", "think")):
+            tier_boost = -1
+        elif any(k in low for k in ("lite", "flash", "sonnet", "haiku", "mini", "nano", "llama-3.3", "llama-3.1")):
             tier_boost = 1
         return (ver, sub_ver, tier_boost, model_id)
 
     def discover_models(self) -> dict:
-        """
-        Queries live APIs ONLY for providers that have an active key in .env (plus local Ollama).
-        Separates REST generateContent models from bidirectional WebSocket Live models.
-        """
         gemini_models = []
         gemini_live_models = []
         gemini_key = self.env.get("GEMINI_API_KEY", "")
@@ -98,10 +395,7 @@ class OmniLLMRouter:
                         if (
                             "generateContent" in methods
                             and ("gemini" in name or "gemma" in name)
-                            and not any(
-                                x in name
-                                for x in ("embedding", "vision", "image", "audio", "tts", "aqa", "robotics", "live")
-                            )
+                            and self._is_rest_text_model("gemini", name)
                         ):
                             gemini_models.append(name)
                     page_token = data.get("nextPageToken", "")
@@ -122,7 +416,7 @@ class OmniLLMRouter:
                 )
                 for m in data.get("data", []):
                     mid = m.get("id", "")
-                    if mid.startswith("claude-"):
+                    if mid.startswith("claude-") and self._is_rest_text_model("claude", mid):
                         claude_models.append(mid)
                 claude_models.sort(key=self._version_sort_key, reverse=True)
             except Exception:
@@ -138,9 +432,7 @@ class OmniLLMRouter:
                 )
                 for m in data.get("data", []):
                     mid = m.get("id", "")
-                    if mid.startswith(("gpt-", "o1", "o3", "o4")) and not any(
-                        x in mid for x in ("image", "audio", "realtime", "transcribe", "tts", "search", "instruct")
-                    ):
+                    if mid.startswith(("gpt-", "o1", "o3", "o4")) and self._is_rest_text_model("openai", mid):
                         openai_models.append(mid)
                 openai_models.sort(key=self._version_sort_key, reverse=True)
             except Exception:
@@ -156,36 +448,9 @@ class OmniLLMRouter:
                 )
                 for m in data.get("data", []):
                     mid = m.get("id", "")
-                    if mid and not any(x in mid.lower() for x in ("whisper", "guard", "tts")):
+                    if mid and self._is_rest_text_model("groq", mid):
                         groq_models.append(mid)
                 groq_models.sort(key=self._version_sort_key, reverse=True)
-            except Exception:
-                pass
-
-        or_free = []
-        or_paid = []
-        or_key = self.env.get("OPENROUTER_API_KEY", "")
-        if or_key:
-            or_free.append("openrouter/free")
-            try:
-                data = self._get_json(
-                    "https://openrouter.ai/api/v1/models",
-                    headers={"Authorization": f"Bearer {or_key}"},
-                )
-                free_list = []
-                paid_list = []
-                for m in data.get("data", []):
-                    mid = m.get("id", "")
-                    pricing = m.get("pricing", {})
-                    is_zero = str(pricing.get("prompt", "1")) == "0" and str(pricing.get("completion", "1")) == "0"
-                    if is_zero or mid.endswith(":free"):
-                        free_list.append((m.get("created", 0), mid))
-                    else:
-                        paid_list.append((m.get("created", 0), mid))
-                free_list.sort(reverse=True)
-                paid_list.sort(reverse=True)
-                or_free.extend([mid for _, mid in free_list])
-                or_paid.extend([mid for _, mid in paid_list[:25]])
             except Exception:
                 pass
 
@@ -197,11 +462,7 @@ class OmniLLMRouter:
         except Exception:
             pass
 
-        active_keys = [
-            k
-            for k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
-            if self.env.get(k)
-        ]
+        active_keys = [k for k in ACTIVE_KEY_VARS if self.env.get(k)]
         catalog = {
             "updated_at": datetime.now().isoformat(),
             "active_keys": active_keys,
@@ -210,8 +471,6 @@ class OmniLLMRouter:
             "claude_paid": list(dict.fromkeys(claude_models)),
             "openai_paid": list(dict.fromkeys(openai_models)),
             "groq_free": list(dict.fromkeys(groq_models)),
-            "openrouter_free": list(dict.fromkeys(or_free)),
-            "openrouter_paid": list(dict.fromkeys(or_paid)),
             "local_ollama": list(dict.fromkeys(local_models)),
         }
         MODEL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -219,11 +478,7 @@ class OmniLLMRouter:
         return catalog
 
     def _load_or_refresh_catalog(self, force_refresh: bool = False) -> dict:
-        current_keys = [
-            k
-            for k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
-            if self.env.get(k)
-        ]
+        current_keys = [k for k in ACTIVE_KEY_VARS if self.env.get(k)]
         if not force_refresh and MODEL_CACHE_PATH.exists():
             try:
                 cached = json.loads(MODEL_CACHE_PATH.read_text(encoding="utf-8"))
@@ -239,7 +494,6 @@ class OmniLLMRouter:
         return self.discover_models()
 
     def discover_voices(self, force_refresh: bool = False) -> list[dict]:
-        """Dynamically fetches all 2,000+ prebuilt & custom voices from GET /v1beta/voices."""
         gemini_key = self.env.get("GEMINI_API_KEY", "")
         if not force_refresh and VOICE_CACHE_PATH.exists():
             try:
@@ -262,16 +516,15 @@ class OmniLLMRouter:
             try:
                 page_token = ""
                 while True:
-                    # Note: 'type' is a response field only — do NOT pass ?type=prebuilt in query params
                     url = (
                         f"https://generativelanguage.googleapis.com/v1beta/voices"
-                        f"?page_size=1000&key={gemini_key}"
+                        f"?type=prebuilt&page_size=1000&key={gemini_key}"
                     )
                     if page_token:
                         url += f"&page_token={urllib.parse.quote(page_token)}"
                     data = self._get_json(url)
                     for v in data.get("voices", []):
-                        raw_name = v.get("name", "").replace("voices/", "").strip()
+                        raw_name = (v.get("id") or v.get("name") or "").replace("voices/", "").strip()
                         if not raw_name or raw_name in seen_ids:
                             continue
                         disp = (v.get("display_name") or v.get("displayName") or raw_name).strip()
@@ -282,8 +535,6 @@ class OmniLLMRouter:
                         lang = str(v.get("language_code") or v.get("languageCode") or "").strip()
 
                         details = [x for x in (context, accent, gender, lang) if x]
-                        if v_type in ("prompted", "replicated"):
-                            details.insert(0, f"Custom ({v_type})")
                         label = f"{disp} — {' • '.join(details)}" if details else disp
                         voices.append({
                             "id": raw_name,
@@ -305,9 +556,8 @@ class OmniLLMRouter:
                 else:
                     api_error = str(exc)
 
-        voices.sort(key=lambda x: (0 if x["type"] != "prebuilt" else 1, x["display_name"].lower()))
+        voices.sort(key=lambda x: x["display_name"].lower())
 
-        # Safety net only if offline or key not yet saved
         if not voices:
             for vid in ("Puck", "Kore", "Charon", "Zephyr", "Fenrir", "Aoede"):
                 voices.append({"id": vid, "display_name": vid, "label": f"{vid} (Fallback)", "type": "prebuilt"})
@@ -329,28 +579,29 @@ class OmniLLMRouter:
         return voices
 
     def get_models_for_mode(self, mode: str) -> list[str]:
-        """Returns all live-discovered REST models for the chosen tier and active API keys."""
         c = self.catalog
+        gem_clean = [m for m in c.get("gemini", []) if self._is_rest_text_model("gemini", m)]
+        groq_clean = [m for m in c.get("groq_free", []) if self._is_rest_text_model("groq", m)]
+
         if mode == "offline_only":
             return ["offline (deterministic-v1)"]
         if mode == "local_only":
             models = c.get("local_ollama", [])
             return ["auto (cascade)"] + models if models else ["offline (no local ollama models found)"]
         if mode == "paid_only":
+            models = gem_clean + c.get("claude_paid", []) + c.get("openai_paid", [])
+            return ["auto (cascade)"] + list(dict.fromkeys(models))
+        if mode == "all (free + paid)":
             models = (
-                c.get("gemini", [])
+                gem_clean
+                + groq_clean
                 + c.get("claude_paid", [])
                 + c.get("openai_paid", [])
-                + c.get("openrouter_paid", [])
+                + c.get("local_ollama", [])
             )
             return ["auto (cascade)"] + list(dict.fromkeys(models))
 
-        models = (
-            c.get("gemini", [])
-            + c.get("groq_free", [])
-            + c.get("openrouter_free", [])
-            + c.get("local_ollama", [])
-        )
+        models = gem_clean + groq_clean + c.get("local_ollama", [])
         return ["auto (cascade)"] + list(dict.fromkeys(models))
 
     def _infer_provider(self, model_id: str) -> str:
@@ -363,23 +614,14 @@ class OmniLLMRouter:
             return "openai"
         if model_id in c.get("groq_free", []):
             return "groq"
-        if model_id in c.get("openrouter_free", []) or model_id in c.get("openrouter_paid", []) or "/" in model_id:
-            return "openrouter"
         return "ollama"
 
     def build_cascade(self) -> list[dict]:
-        """
-        1. If a specific model is selected: try it first -> cycle ALL remaining models on that SAME API key/provider.
-        2. Then cascade across remaining configured API keys in order:
-           Gemini -> Anthropic -> OpenAI -> Groq -> OpenRouter -> Local Ollama -> Offline.
-        """
         c = self.catalog
-        gem_chain = [{"provider": "gemini", "model": m, "tier": "api"} for m in c.get("gemini", [])]
+        gem_chain = [{"provider": "gemini", "model": m, "tier": "api"} for m in c.get("gemini", []) if self._is_rest_text_model("gemini", m)]
         ant_chain = [{"provider": "claude", "model": m, "tier": "api"} for m in c.get("claude_paid", [])]
         oai_chain = [{"provider": "openai", "model": m, "tier": "api"} for m in c.get("openai_paid", [])]
-        grq_chain = [{"provider": "groq", "model": m, "tier": "api"} for m in c.get("groq_free", [])]
-        or_free_chain = [{"provider": "openrouter", "model": m, "tier": "api"} for m in c.get("openrouter_free", [])]
-        or_paid_chain = [{"provider": "openrouter", "model": m, "tier": "api"} for m in c.get("openrouter_paid", [])]
+        grq_chain = [{"provider": "groq", "model": m, "tier": "api"} for m in c.get("groq_free", []) if self._is_rest_text_model("groq", m)]
         local_chain = [{"provider": "ollama", "model": m, "tier": "local"} for m in c.get("local_ollama", [])]
         offline_chain = [{"provider": "offline", "model": "deterministic-v1", "tier": "offline"}]
 
@@ -394,19 +636,24 @@ class OmniLLMRouter:
                 "gemini": gem_chain,
                 "claude": ant_chain,
                 "openai": oai_chain,
-                "openrouter": or_paid_chain,
             }
-            bucket_order = ["gemini", "claude", "openai", "openrouter"]
+            bucket_order = ["gemini", "claude", "openai"]
+        elif self.mode == "all (free + paid)":
+            provider_buckets = {
+                "gemini": gem_chain,
+                "groq": grq_chain,
+                "claude": ant_chain,
+                "openai": oai_chain,
+                "ollama": local_chain,
+            }
+            bucket_order = ["gemini", "groq", "claude", "openai", "ollama"]
         else:
             provider_buckets = {
                 "gemini": gem_chain,
-                "claude": ant_chain,
-                "openai": oai_chain,
                 "groq": grq_chain,
-                "openrouter": or_free_chain + or_paid_chain,
                 "ollama": local_chain,
             }
-            bucket_order = ["gemini", "claude", "openai", "groq", "openrouter", "ollama"]
+            bucket_order = ["gemini", "groq", "ollama"]
 
         ordered_steps: list[dict] = []
         seen: set[tuple[str, str]] = set()
@@ -423,25 +670,131 @@ class OmniLLMRouter:
             _append_step(pinned_prov, fm, "forced")
 
             same_api_models = provider_buckets.get(pinned_prov, [])
-            if not same_api_models:
-                fallback_map = {
-                    "gemini": gem_chain,
-                    "claude": ant_chain,
-                    "openai": oai_chain,
-                    "groq": grq_chain,
-                    "openrouter": or_free_chain + or_paid_chain,
-                    "ollama": local_chain,
-                }
-                same_api_models = fallback_map.get(pinned_prov, [])
-
-            for item in same_api_models:
+            for item in same_api_models[:2]:
                 _append_step(item["provider"], item["model"], "same_api_fallback")
 
         for prov in bucket_order:
-            for item in provider_buckets.get(prov, []):
+            for item in provider_buckets.get(prov, [])[:2]:
                 _append_step(item["provider"], item["model"], item["tier"])
 
         return ordered_steps + offline_chain
+
+    def get_provider_models_map(self, mode: str | None = None) -> dict[str, list[str]]:
+        active_mode = mode or self.mode
+        if active_mode == "offline_only":
+            return {}
+
+        c = self.catalog
+        mapping: dict[str, list[str]] = {}
+
+        if active_mode == "local_only":
+            if c.get("local_ollama"):
+                mapping["ollama"] = c["local_ollama"]
+            return mapping
+
+        if self.env.get("GEMINI_API_KEY") and c.get("gemini"):
+            gem_rest = [m for m in c["gemini"] if self._is_rest_text_model("gemini", m)]
+            if gem_rest:
+                mapping["gemini"] = gem_rest
+
+        if active_mode in ("paid_only", "all (free + paid)"):
+            if self.env.get("ANTHROPIC_API_KEY") and c.get("claude_paid"):
+                mapping["claude"] = c["claude_paid"]
+            if self.env.get("OPENAI_API_KEY") and c.get("openai_paid"):
+                mapping["openai"] = [m for m in c["openai_paid"] if self._is_rest_text_model("openai", m)]
+
+        if active_mode in ("free_first", "all (free + paid)"):
+            if self.env.get("GROQ_API_KEY") and c.get("groq_free"):
+                groq_rest = [m for m in c["groq_free"] if self._is_rest_text_model("groq", m)]
+                if groq_rest:
+                    mapping["groq"] = groq_rest
+
+        if active_mode in ("free_first", "all (free + paid)") and c.get("local_ollama"):
+            mapping["ollama"] = c["local_ollama"]
+
+        return mapping
+
+    @staticmethod
+    def pick_cost_safe_default(models: list[str]) -> str:
+        if not models:
+            return ""
+        preferred_exact = (
+            "gpt-5.4-mini",
+            "gpt-4.1-mini",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "qwen/qwen3.8-27b",
+            "llama-3.3-70b-versatile",
+            "claude-haiku-5-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-4-6",
+        )
+        for pref in preferred_exact:
+            if pref in models:
+                return pref
+
+        safe_keywords = ("flash", "lite", "sonnet", "haiku", "mini", "nano", "llama-3.3", "llama-3.1", "qwen3")
+        for m in models:
+            low = m.lower()
+            if (
+                any(k in low for k in safe_keywords)
+                and not any(r in low for r in ("reasoning", "lfm-3", "qwq", "-r1", "ember", "think"))
+                and not any(x in low for x in ("opus", "ultra", "pro", "o1", "o3"))
+            ):
+                return m
+        return models[0]
+
+    def call_provider_isolated(
+        self,
+        provider: str,
+        pinned_model: str | None,
+        prompt: str,
+        max_tokens: int = 2048,
+    ) -> tuple[str | None, str, str]:
+        pmap = self.get_provider_models_map(mode=self.mode)
+        avail = list(pmap.get(provider, []))
+        if not avail:
+            return None, f"{provider}:none", f"No active {self.mode} models for {provider}"
+
+        def _fallback_priority(mid: str) -> tuple[int, str]:
+            low = mid.lower()
+            if any(k in low for k in ("gpt-5.4-mini", "gpt-4.1-mini", "gemini-3.5-flash", "qwen/qwen3", "claude-haiku")):
+                return (1, mid)
+            if any(k in low for k in ("reasoning", "allam", "gpt-oss", "lfm-3", "qwq", "-r1", "ember", "think")):
+                return (3, mid)
+            if any(k in low for k in ("opus", "ultra", "pro", "o1", "o3", "405b")):
+                return (4, mid)
+            return (2, mid)
+
+        valid_pin = (
+            pinned_model
+            if (pinned_model and pinned_model in avail and self._is_rest_text_model(provider, pinned_model))
+            else None
+        )
+        fallbacks = sorted([m for m in avail if m != valid_pin], key=_fallback_priority)[:2]
+        chain = ([valid_pin] if valid_pin else []) + fallbacks
+
+        orig_max = self.max_tokens
+        self.max_tokens = max_tokens
+        last_err = ""
+        try:
+            for idx, mod in enumerate(chain):
+                try:
+                    text = self._call_provider(provider, mod, prompt)
+                    note = ""
+                    if valid_pin and mod != valid_pin:
+                        note = f"Fallback within {provider}: `{valid_pin}` failed → used `{mod}`"
+                    return text, f"{provider}:{mod}", note
+                except Exception as exc:
+                    last_err = str(exc)
+                    if any(code in last_err for code in ("HTTP Error 401", "HTTP Error 402", "HTTP Error 403")):
+                        break
+                    if idx < len(chain) - 1:
+                        time.sleep(2.0 if "429" in last_err else 0.6)
+                    continue
+            return None, f"{provider}:failed", f"All {provider} models failed ({last_err[:120]})"
+        finally:
+            self.max_tokens = orig_max
 
     def _call_provider(
         self,
@@ -451,6 +804,8 @@ class OmniLLMRouter:
         audio_bytes: bytes | None = None,
         audio_mime: str = "audio/wav",
     ) -> str:
+        sharing_on = self.env.get("OPENAI_DATA_SHARING", "true").lower() in ("1", "true", "yes")
+
         if provider == "gemini":
             key = self.env.get("GEMINI_API_KEY", "")
             if not key:
@@ -463,16 +818,37 @@ class OmniLLMRouter:
                         "data": base64.b64encode(audio_bytes).decode("ascii"),
                     }
                 })
+
+            gen_cfg: dict = {"maxOutputTokens": self.max_tokens, "temperature": 0.2}
+            if model.lower().startswith(("gemini-3", "gemini-4")):
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
             res = self._post_json(
                 url,
                 {},
                 {
                     "contents": [{"parts": parts}],
-                    "generationConfig": {"maxOutputTokens": self.max_tokens, "temperature": 0.2},
+                    "generationConfig": gen_cfg,
                 },
+                timeout_override=45,
             )
-            return res["candidates"][0]["content"]["parts"][0]["text"].strip()
+            usage = res.get("usageMetadata") or {}
+            self.ledger.record_call(
+                "gemini",
+                model,
+                int(usage.get("promptTokenCount") or len(prompt) // 4),
+                int(usage.get("candidatesTokenCount") or 0),
+                openai_sharing_enabled=sharing_on,
+            )
+            cand = (res.get("candidates") or [{}])[0]
+            resp_parts = cand.get("content", {}).get("parts", [])
+            content = "".join(
+                p.get("text", "") for p in resp_parts if not p.get("thought")
+            ).strip()
+            if not content:
+                raise RuntimeError(f"Empty content from {model}")
+            return content
 
         if audio_bytes:
             raise RuntimeError("Direct voice input requires a Gemini model")
@@ -486,11 +862,32 @@ class OmniLLMRouter:
                 {"x-api-key": key, "anthropic-version": "2023-06-01"},
                 {
                     "model": model,
-                    "max_tokens": self.max_tokens,
+                    "max_tokens": max(self.max_tokens, 2048),
                     "messages": [{"role": "user", "content": prompt}],
                 },
+                timeout_override=45,
             )
-            return res["content"][0]["text"].strip()
+            usage = res.get("usage") or {}
+            blocks = res.get("content") or []
+            content = "".join(
+                b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+            ).strip()
+            if not content:
+                content = "".join(
+                    b.get("thinking", "") for b in blocks if isinstance(b, dict) and b.get("type") == "thinking"
+                ).strip()
+
+            self.ledger.record_call(
+                "claude",
+                model,
+                int(usage.get("input_tokens") or len(prompt) // 4),
+                int(usage.get("output_tokens") or len(content) // 4),
+                openai_sharing_enabled=sharing_on,
+            )
+            if not content:
+                raise RuntimeError(f"Empty text block from {model}")
+            return content
+
 
         if provider == "openai":
             key = self.env.get("OPENAI_API_KEY", "")
@@ -505,52 +902,99 @@ class OmniLLMRouter:
                     "max_completion_tokens": self.max_tokens,
                 },
             )
-            return res["choices"][0]["message"]["content"].strip()
+            usage = res.get("usage") or {}
+            content = res["choices"][0]["message"]["content"].strip()
+            self.ledger.record_call(
+                "openai",
+                model,
+                int(usage.get("prompt_tokens") or len(prompt) // 4),
+                int(usage.get("completion_tokens") or len(content) // 4),
+                openai_sharing_enabled=sharing_on,
+            )
+            return content
 
         if provider == "groq":
             key = self.env.get("GROQ_API_KEY", "")
             if not key:
                 raise RuntimeError("No GROQ_API_KEY in .env")
+            payload: dict = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": self.max_tokens,
+                "temperature": 0.2,
+            }
+            low_m = model.lower()
+            if "qwen3" in low_m:
+                payload["reasoning_effort"] = "none"
+            elif "gpt-oss" in low_m or "muse-spark" in low_m:
+                payload["reasoning_effort"] = "low"
+                payload["reasoning_format"] = "hidden"
+
             res = self._post_json(
                 "https://api.groq.com/openai/v1/chat/completions",
                 {"Authorization": f"Bearer {key}"},
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": self.max_tokens,
-                    "temperature": 0.2,
-                },
+                payload,
             )
-            return res["choices"][0]["message"]["content"].strip()
-
-        if provider == "openrouter":
-            key = self.env.get("OPENROUTER_API_KEY", "")
-            if not key:
-                raise RuntimeError("No OPENROUTER_API_KEY in .env")
-            res = self._post_json(
-                "https://openrouter.ai/api/v1/chat/completions",
-                {"Authorization": f"Bearer {key}"},
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": self.max_tokens,
-                    "temperature": 0.2,
-                },
+            usage = res.get("usage") or {}
+            content = (res["choices"][0]["message"].get("content") or "").strip()
+            self.ledger.record_call(
+                "groq",
+                model,
+                int(usage.get("prompt_tokens") or len(prompt) // 4),
+                int(usage.get("completion_tokens") or len(content) // 4),
+                openai_sharing_enabled=sharing_on,
             )
-            return res["choices"][0]["message"]["content"].strip()
+            if not content:
+                raise RuntimeError(f"Empty content from {model}")
+            return content
 
         if provider == "ollama":
-            res = self._post_json(
-                f"{self.ollama_url}/chat/completions",
-                {"Authorization": "Bearer ollama"},
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": self.max_tokens,
+            is_qwen3 = "qwen3" in model.lower()
+            ollama_prompt = f"/no_think\n{prompt}" if is_qwen3 else prompt
+            native_chat_url = self.ollama_url.replace("/v1", "/api/chat")
+            native_payload: dict = {
+                "model": model,
+                "messages": [{"role": "user", "content": ollama_prompt}],
+                "stream": False,
+                "options": {
+                    "num_predict": max(self.max_tokens, 1024),
                     "temperature": 0.2,
                 },
-            )
-            return res["choices"][0]["message"]["content"].strip()
+            }
+            if is_qwen3:
+                native_payload["think"] = False
+
+            try:
+                res = self._post_json(native_chat_url, {}, native_payload, timeout_override=90)
+                msg_obj = res.get("message") or {}
+                raw_out = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+            except Exception:
+                res = self._post_json(
+                    f"{self.ollama_url}/chat/completions",
+                    {"Authorization": "Bearer ollama"},
+                    {
+                        "model": model,
+                        "messages": [{"role": "user", "content": ollama_prompt}],
+                        "max_tokens": max(self.max_tokens, 1024),
+                        "temperature": 0.2,
+                    },
+                    timeout_override=90,
+                )
+                raw_out = (res["choices"][0]["message"].get("content") or "").strip()
+
+            if "</think>" in raw_out:
+                content = raw_out.split("</think>", 1)[1].strip()
+            else:
+                content = re.sub(r"<think>.*?</think>", "", raw_out, flags=re.DOTALL).strip()
+            if not content:
+                content = raw_out
+
+            self.ledger.record_call("ollama", model, len(prompt) // 4, len(content) // 4, False)
+            if not content:
+                raise RuntimeError(f"Empty content from {model}")
+            return content
+
+
 
         raise RuntimeError("Unknown provider")
 
@@ -560,10 +1004,6 @@ class OmniLLMRouter:
         audio_bytes: bytes | None = None,
         audio_mime: str = "audio/wav",
     ) -> tuple[str | None, str, str]:
-        """
-        Executes prompt across the ordered cascade (pinned model -> same-API models -> next API keys).
-        Returns (response_text_or_None, engine_label, fallback_notice).
-        """
         cascade = self.build_cascade()
         pinned_name = self.forced_model if (self.forced_model and not self.forced_model.startswith("offline")) else None
 
@@ -645,10 +1085,6 @@ class OmniLLMRouter:
         audio_bytes: bytes | None = None,
         audio_mime: str = "audio/wav",
     ) -> tuple[str, str, str]:
-        """
-        Multi-turn conversational assistant supporting both text and direct voice audio input.
-        Returns (reply_text, engine_label, fallback_notice).
-        """
         history_lines = []
         for m in messages[-10:]:
             role_tag = "User" if m["role"] == "user" else "Assistant"
