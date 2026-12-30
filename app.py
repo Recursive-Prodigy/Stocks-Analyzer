@@ -2626,10 +2626,12 @@ def main():
             m_market_in = mf3.selectbox(
                 "Market",
                 ["US", "IN"],
+                index=1 if is_india_mode else 0,
                 format_func=lambda m: "🇺🇸 US / Global UCITS ($)" if m == "US" else "🇮🇳 India NSE (₹)",
                 key="manual_mkt_sel",
             )
             is_manual_in = m_market_in == "IN"
+
 
             m_ticker_in = mf1.text_input(
                 "NSE Symbol" if is_manual_in else "Ticker (US / .L UCITS)",
@@ -2719,15 +2721,21 @@ def main():
                         format="%.2f",
                         key="manual_px_usd",
                     )
+                safe_fx_default = (
+                    float(effective_fx)
+                    if float(effective_fx) >= 50.0
+                    else (float(spot_fx) if float(spot_fx) >= 50.0 else 92.98)
+                )
                 m_fx_in = mf7.number_input(
                     "Entry USD/INR Rate",
                     min_value=50.0,
                     max_value=200.0,
-                    value=float(effective_fx),
+                    value=safe_fx_default,
                     step=0.10,
                     format="%.2f",
                     key="manual_fx_usd",
                 )
+
 
             m_sleeve_in = mf8.selectbox(
                 "Sleeve",
@@ -3128,15 +3136,147 @@ def main():
             watch_df = full_pf[full_pf["Status"] == "WATCHING"]
             closed_df = full_pf[full_pf["Status"] == "CLOSED"]
 
-            st.markdown("#### 💰 Active Investments (Real Capital Deployed)")
+            st.markdown("#### 💰 Active Investments (Live Card View)")
             if inv_df.empty:
                 st.caption("No active investments logged yet. Promote a Watchlist pick below or add one above.")
             else:
-                inv_cols = [
-                    "Symbol", "Company", "Sleeve", "LTCG Guard", "Market", "Entry Price", "Live Price", "Stop / Peak",
-                    "Return %", "Breakeven %", "Qty", "Value (₹)", "Net P&L (₹)", "Next Review", "Max Hold", "Alert"
-                ]
-                st.dataframe(inv_df[inv_cols], width="stretch", hide_index=True)
+                # 2-column responsive card grid (only INVESTED positions)
+                inv_records = inv_df.to_dict(orient="records")
+                for i in range(0, len(inv_records), 2):
+                    row_cols = st.columns(2)
+                    for col, r in zip(row_cols, inv_records[i : i + 2]):
+                        rid = int(r["ID"])
+                        tkr_raw = str(r["ticker"])
+                        sym = str(r["Symbol"])
+                        comp = str(r["Company"])
+                        is_in_c = r["Market"] == "IN" or tkr_raw.endswith(".NS")
+                        unit = "₹" if is_in_c else "$"
+                        entry_px = float(r["Entry Price"])
+                        live_px = float(r["Live Price"])
+                        stop_px = float(r["_stop_raw"])
+                        qty = float(r["Qty"])
+                        ret_pct = float(r["Return %"])
+                        pnl_inr = float(r["Net P&L (₹)"])
+                        val_inr = float(r["Value (₹)"])
+                        alert_flag = str(r["Alert"])
+
+                        with col:
+                            with st.container(border=True):
+                                hdr_l, hdr_r = st.columns([2.2, 1.0])
+                                hdr_l.markdown(f"### {sym}  \n**{comp}**")
+                                badge_color = "🟢" if ret_pct >= 0 else "🔻"
+                                hdr_r.metric(
+                                    label=f"{r['Sleeve'].split()[0]}",
+                                    value=f"{unit}{live_px:,.2f}",
+                                    delta=f"{ret_pct:+.2f}%",
+                                )
+
+                                # Compact X-Y mini chart: 90D price if scan has sparkline, else Entry -> Stop -> Live bar/line
+                                spark = (data.get("sparklines", {}) if has_scan_data else {}).get(tkr_raw)
+                                if spark is not None and not spark.empty:
+                                    chart_df = spark[["Close"]].copy()
+                                    chart_df["Entry"] = entry_px
+                                    if stop_px > 0:
+                                        chart_df["Stop"] = stop_px
+                                    st.line_chart(chart_df, height=130)
+                                else:
+                                    xy_df = pd.DataFrame(
+                                        {
+                                            "Price": [stop_px if stop_px > 0 else entry_px * 0.94, entry_px, live_px],
+                                        },
+                                        index=["Stop", "Entry", "Live"],
+                                    )
+                                    st.line_chart(xy_df, height=130)
+
+                                st.caption(
+                                    f"{badge_color} **Qty:** `{qty:g}` • **Avg:** `{unit}{entry_px:,.2f}` • "
+                                    f"**Val:** `₹{val_inr:,.0f}` • **P&L:** `₹{pnl_inr:+,.0f}`  \n"
+                                    f"**LTCG:** `{r['LTCG Guard']}` • **Stop:** `{unit}{stop_px:,.2f}`"
+                                    + (f" • ⚠️ `{alert_flag}`" if alert_flag != "OK" else "")
+                                )
+
+                                # Card-scoped actions (never mixes CLOSED or WATCHING)
+                                a1, a2, a3 = st.columns(3)
+                                with a1.popover("✏️ Edit", width="stretch"):
+                                    new_qty = st.number_input(
+                                        "Shares",
+                                        min_value=0.0001,
+                                        value=max(0.0001, qty),
+                                        format="%.4f" if not is_in_c else "%.0f",
+                                        key=f"card_qty_{rid}",
+                                    )
+                                    new_px = st.number_input(
+                                        f"Avg Price ({unit})",
+                                        min_value=0.0001,
+                                        value=max(0.0001, entry_px),
+                                        format="%.4f",
+                                        key=f"card_px_{rid}",
+                                    )
+                                    new_slv = st.selectbox(
+                                        "Sleeve",
+                                        ["SHORT_TERM", "CORE_LONG"],
+                                        index=0 if r["_sleeve_raw"] == "SHORT_TERM" else 1,
+                                        key=f"card_slv_{rid}",
+                                    )
+                                    new_dt = st.text_input("Buy Date", value=str(r["Date"]), key=f"card_dt_{rid}")
+                                    if st.button("💾 Save", key=f"card_save_{rid}", type="primary", width="stretch"):
+                                        edit_watchlist_position(
+                                            conn=conn,
+                                            row_id=rid,
+                                            market=str(r["Market"]),
+                                            ticker=tkr_raw,
+                                            company=comp,
+                                            entry_price=float(new_px),
+                                            entry_fx=1.0 if is_in_c else max(1.0, float(r["_entry_fx_raw"])),
+                                            shares=float(new_qty),
+                                            sleeve_horizon=new_slv,
+                                            added_date=new_dt,
+                                            notes=str(r["Notes"]),
+                                        )
+                                        st.toast(f"Updated {sym}!")
+                                        st.rerun()
+
+                                with a2.popover("🚪 Sell", width="stretch"):
+                                    s_qty = st.number_input(
+                                        "Sell Qty",
+                                        min_value=0.0001,
+                                        max_value=max(0.0001, qty),
+                                        value=max(0.0001, qty),
+                                        format="%.4f" if not is_in_c else "%.0f",
+                                        key=f"card_sq_{rid}",
+                                    )
+                                    s_px = st.number_input(
+                                        f"Exit Price ({unit})",
+                                        min_value=0.0001,
+                                        value=max(0.0001, live_px),
+                                        format="%.4f",
+                                        key=f"card_spx_{rid}",
+                                    )
+                                    s_dt = st.text_input(
+                                        "Exit Date",
+                                        value=datetime.now().strftime("%Y-%m-%d"),
+                                        key=f"card_sdt_{rid}",
+                                    )
+                                    if st.button("Confirm Sale", key=f"card_sell_{rid}", type="primary", width="stretch"):
+                                        pnl_c = close_watchlist_position(
+                                            conn=conn,
+                                            row_id=rid,
+                                            exit_price=float(s_px),
+                                            exit_fx=1.0 if is_in_c else float(spot_now),
+                                            close_note=f"Sold via card ({s_qty:g} @ {s_px:.2f})",
+                                            sell_qty=float(s_qty),
+                                            exit_date=s_dt,
+                                        )
+                                        st.toast(f"Sold {sym} • Realized P&L: ₹{pnl_c:+,.0f}")
+                                        st.rerun()
+
+                                with a3.popover("🗑️ Delete", width="stretch"):
+                                    st.warning(f"Permanently delete **{sym}** (`{qty:g}` sh)?")
+                                    if st.button("Confirm Delete", key=f"card_del_{rid}", width="stretch"):
+                                        remove_from_watchlist(conn, rid)
+                                        st.toast(f"Deleted {sym} from Active Investments.")
+                                        st.rerun()
+
 
             st.markdown("#### 👀 Paper Watchlist (Tracking Before Deployment)")
             if watch_df.empty:

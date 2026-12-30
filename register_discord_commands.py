@@ -34,8 +34,65 @@ COMMANDS = [
     {"name": "audit", "description": "Run full portfolio audit & AI rotation strategist"},
     {"name": "tax", "description": "View FY realized STCG/LTCG & open holding windows"},
     {"name": "history", "description": "View last 10 closed trades and realized P&L"},
+    {"name": "limits", "description": "List all active 3-month / GTC sell limiters with start & end dates"},
+    {
+        "name": "addlimit",
+        "description": "Note an active sell stop / stop-limit order",
+        "options": [
+            {"name": "ticker", "description": "Stock symbol (e.g. IVE, FEIM)", "type": 3, "required": True},
+            {"name": "trigger", "description": "Stop trigger price", "type": 10, "required": True},
+            {"name": "limit", "description": "Optional limit price", "type": 10, "required": False},
+            {"name": "shares", "description": "Optional share qty", "type": 10, "required": False},
+            {"name": "days", "description": "Validity in days (default 90)", "type": 4, "required": False},
+            {"name": "end_date", "description": "Optional exact end date (YYYY-MM-DD)", "type": 3, "required": False},
+        ],
+    },
+    {
+        "name": "cancellimit",
+        "description": "Mark an active sell limiter as cancelled",
+        "options": [
+            {"name": "target", "description": "Ticker symbol or limiter ID", "type": 3, "required": True},
+        ],
+    },
+    {
+        "name": "marketscan",
+        "description": "Remotely run a full market scan on your PC with mode & INR amount",
+        "options": [
+            {
+                "name": "mode",
+                "description": "Market universe to scan",
+                "type": 3,
+                "required": True,
+                "choices": [
+                    {"name": "All Markets Combined (US + India NSE)", "value": "all_global"},
+                    {"name": "All US Stocks (NYSE/NASDAQ/AMEX)", "value": "us_all"},
+                    {"name": "US Tech / Nasdaq", "value": "us_tech"},
+                    {"name": "All Indian Market Stocks (NSE)", "value": "india_nse"},
+                    {"name": "Full INDmoney Catalog", "value": "all_indmoney"},
+                    {"name": "All ETFs & Bundles", "value": "all_etfs"},
+                ],
+            },
+            {
+                "name": "amount",
+                "description": "Capital amount to size in INR (e.g. 5000)",
+                "type": 10,
+                "required": True,
+            },
+            {
+                "name": "engine",
+                "description": "Ranking engine (Python Top 10 vs Multi-AI Council Top 3)",
+                "type": 3,
+                "required": False,
+                "choices": [
+                    {"name": "Python Quant (Fast Top 10)", "value": "python"},
+                    {"name": "Multi-AI Council (Cross-Check Top 3 + Why)", "value": "ai_council"},
+                ],
+            },
+        ],
+    },
     {"name": "wipe", "description": "Wipe all open & watchlist positions from local DB"},
     {"name": "queue", "description": "Inspect pending items in the cloud sync queue"},
+    {"name": "cancel", "description": "Cancel the latest queued command (prioritizes pending market scans)"},
     {"name": "clearqueue", "description": "Clear all pending items in the cloud sync queue"},
     {
         "name": "scan",

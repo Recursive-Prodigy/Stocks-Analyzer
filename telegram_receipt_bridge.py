@@ -21,6 +21,7 @@ from ingest_us import (
     init_db,
     drain_supabase_inbox,
     get_watchlist,
+    get_active_limiters,
     fetch_usd_normalized_quotes,
     reconcile_position_from_snapshot,
     reconcile_order_by_date,
@@ -28,6 +29,7 @@ from ingest_us import (
     remove_from_watchlist,
     edit_watchlist_position,
     close_watchlist_position,
+    run_headless_market_scan,
     _sanitize_trade_date,
     _send_discord_markdown_chunked,
 )
@@ -352,9 +354,97 @@ def _start_discord_gateway_listener() -> None:
                 conn.close()
             return
 
-        # 2. Free-text edit / del / undo / sell commands + Gemini fallback for "total" & past dates
-        if not text:
+        if not text or text.startswith("/"):
             return
+
+        lower = text.lower()
+
+        # 2. Cancel / Abort
+        if re.match(r"^(cancel|stop|abort|nevermind|nvm)$", lower):
+            await message.reply(
+                "🛑 Plain-text commands run immediately while your PC is on. "
+                "To cancel a queued cloud command, run `/cancel`."
+            )
+            return
+
+        # 3. Natural-language market scan ("scan indian market", "scan us tech for 15000 ai")
+        if re.search(r"\bscan\b", lower) and re.search(
+            r"\b(market|indian?|nse|us|nasdaq|tech|etfs?|global|indmoney|stocks?)\b", lower
+        ):
+            req_mode = ""
+            if re.search(r"\b(indian?|nse)\b", lower):
+                req_mode = "india_nse"
+            elif re.search(r"\b(tech|nasdaq)\b", lower):
+                req_mode = "us_tech"
+            elif re.search(r"\b(etfs?|bundles?|gold|ucits)\b", lower):
+                req_mode = "all_etfs"
+            elif re.search(r"\b(indmoney)\b", lower):
+                req_mode = "all_indmoney"
+            elif re.search(r"\b(us|usa|nyse|amex|american)\b", lower):
+                req_mode = "us_all"
+            elif re.search(r"\b(global|all markets?|both)\b", lower):
+                req_mode = "all_global"
+
+            amt_m = re.search(r"(?:₹|rs\.?|inr|\bfor\b|\bwith\b)\s*([0-9][0-9.,]*)", text, re.I)
+            req_amt = float(amt_m.group(1).replace(",", "")) if amt_m else 0.0
+            req_eng = "ai_council" if re.search(r"\b(ai|council|cross[- ]?check|multi[- ]?ai)\b", lower) else "python"
+
+            if not req_mode:
+                await message.reply(
+                    "📡 **Which market mode do you want to scan?**\n"
+                    "`all_global`, `us_all`, `us_tech`, `india_nse`, `all_indmoney`, or `all_etfs`\n"
+                    "Example: `scan indian market for 15000` or `scan us tech for 5000 ai`"
+                )
+                return
+
+            if req_amt <= 0:
+                await message.reply(
+                    f"📡 Got it — **`{req_mode}`** scan!\n"
+                    f"How much INR do you want to size for? Reply like: `scan {req_mode} for 15000` "
+                    "(add `ai` for Multi-AI Council Top 3)."
+                )
+                return
+
+            eng_label = "Multi-AI Council (Top 3 + Why)" if req_eng == "ai_council" else "Python Quant (Top 10)"
+            await message.reply(
+                f"⏳ **Running Market Scan:** `{req_mode}` • `{eng_label}` • `₹{req_amt:,.0f}`..."
+            )
+            try:
+                html_out = await asyncio.to_thread(
+                    run_headless_market_scan,
+                    scan_mode=req_mode,
+                    capital_inr=req_amt,
+                    engine=req_eng,
+                    top_n=10,
+                )
+
+                _send_discord_markdown_chunked(html_out)
+            except Exception as exc:
+                await message.reply(f"⚠️ **Market scan failed:** `{exc}`")
+            return
+
+        # 4. Quick limits check
+        if re.search(r"\b(limits?|limiters?|active stop)\b", lower):
+            conn = init_db()
+            lims = get_active_limiters(conn)
+            conn.close()
+            if not lims:
+                await message.reply("✅ No active GTC sell limiters noted.")
+                return
+            lines = ["🛡️ **Active Sell Limiters (GTC / 3-Month)**\n"]
+            for lm in lims:
+                unit_l = "₹" if lm["market"] == "IN" else "$"
+                px_txt = f"trig `{unit_l}{lm['trigger_price']:.2f}`"
+                if lm["limit_price"]:
+                    px_txt += f" / lim `{unit_l}{lm['limit_price']:.2f}`"
+                lines.append(
+                    f"• **#{lm['id']} {lm['ticker'].replace('.NS', '')}** — {px_txt}\n"
+                    f"  Valid: `{lm['start_date']}` → `{lm['end_date']}`"
+                )
+            await message.reply("\n".join(lines))
+            return
+
+        # 5. Free-text edit / del / undo / sell commands + Gemini fallback for "total" & past dates
         conn = init_db()
         try:
             fast = _parse_fast_discord_cmd(text)

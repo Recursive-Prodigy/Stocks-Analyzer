@@ -45,10 +45,130 @@ def _reset_yf_crumb_cache() -> None:
         pass
 
 
+def init_limiters_table(conn: sqlite3.Connection) -> None:
+    """Ensures the active_limiters table exists for tracking GTC / 3-month sell stop-limits."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS active_limiters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            market TEXT DEFAULT 'US',
+            order_type TEXT DEFAULT 'STOP_LIMIT',
+            shares REAL,
+            trigger_price REAL NOT NULL,
+            limit_price REAL,
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            status TEXT DEFAULT 'ACTIVE',
+            notes TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+
+
+def add_limiter(
+    conn: sqlite3.Connection,
+    ticker: str,
+    trigger_price: float,
+    limit_price: float | None = None,
+    shares: float | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    days: int = 90,
+    order_type: str = "STOP_LIMIT",
+    notes: str = "",
+) -> int:
+    init_limiters_table(conn)
+    clean_tkr = ticker.strip().upper().replace(".NS", "")
+    is_in = ticker.strip().upper().endswith(".NS")
+    db_tkr = f"{clean_tkr}.NS" if is_in else clean_tkr
+    sd = start_date if (start_date and len(start_date) == 10) else datetime.now().date().isoformat()
+    if end_date and len(end_date) == 10:
+        ed = end_date
+    else:
+        ed = (datetime.fromisoformat(sd).date() + timedelta(days=int(days))).isoformat()
+
+    cur = conn.execute(
+        """
+        INSERT INTO active_limiters (
+            ticker, market, order_type, shares, trigger_price, limit_price,
+            start_date, end_date, status, notes
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+        """,
+        (
+            db_tkr,
+            "IN" if is_in else "US",
+            order_type.upper(),
+            shares,
+            float(trigger_price),
+            limit_price,
+            sd,
+            ed,
+            notes,
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def get_active_limiters(conn: sqlite3.Connection) -> list[dict]:
+    init_limiters_table(conn)
+    today_iso = datetime.now().date().isoformat()
+    conn.execute(
+        "UPDATE active_limiters SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND end_date < ?",
+        (today_iso,),
+    )
+    conn.commit()
+    rows = conn.execute(
+        """
+        SELECT id, ticker, market, order_type, shares, trigger_price, limit_price, start_date, end_date, notes
+        FROM active_limiters
+        WHERE status = 'ACTIVE'
+        ORDER BY end_date ASC
+        """
+    ).fetchall()
+    return [
+        {
+            "id": r[0],
+            "ticker": r[1],
+            "market": r[2],
+            "order_type": r[3],
+            "shares": r[4],
+            "trigger_price": r[5],
+            "limit_price": r[6],
+            "start_date": r[7],
+            "end_date": r[8],
+            "notes": r[9],
+        }
+        for r in rows
+    ]
+
+
+def cancel_limiter(conn: sqlite3.Connection, ticker_or_id: str) -> int:
+    init_limiters_table(conn)
+    raw = str(ticker_or_id).strip().upper()
+    if raw.isdigit():
+        cur = conn.execute(
+            "UPDATE active_limiters SET status = 'CANCELLED' WHERE id = ? AND status = 'ACTIVE'",
+            (int(raw),),
+        )
+    else:
+        clean = raw.replace(".NS", "")
+        cur = conn.execute(
+            "UPDATE active_limiters SET status = 'CANCELLED' WHERE UPPER(REPLACE(ticker, '.NS', '')) = ? AND status = 'ACTIVE'",
+            (clean,),
+        )
+    conn.commit()
+    return cur.rowcount
+
+
 def migrate_watchlist_schema(conn: sqlite3.Connection) -> None:
     """
     Safely upgrades an existing watchlist table with lifecycle, stop-loss, and reminder columns,
-    and ensures the FIFO trade_lots table exists.
+    and ensures the FIFO trade_lots and active_limiters tables exist.
     """
     cur = conn.cursor()
     cur.execute(
@@ -76,7 +196,6 @@ def migrate_watchlist_schema(conn: sqlite3.Connection) -> None:
     existing_cols = [row[1] for row in cur.fetchall()]
     existing_set = set(existing_cols)
 
-    # Rebuild table once if legacy UNIQUE(market, ticker) exists so closed trade history never collides
     if "UNIQUE" in table_ddl:
         all_col_defs = [
             "id INTEGER PRIMARY KEY AUTOINCREMENT",
@@ -106,7 +225,6 @@ def migrate_watchlist_schema(conn: sqlite3.Connection) -> None:
         if col_name not in existing_set:
             cur.execute(f"ALTER TABLE watchlist ADD COLUMN {col_name} {col_def}")
 
-    # FIFO lot ledger for exact per-batch LTCG / STCG tracking across merged positions
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS trade_lots (
@@ -123,6 +241,8 @@ def migrate_watchlist_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+
+    init_limiters_table(conn)
 
     today = datetime.now().date()
     default_rev = (today + timedelta(days=7)).isoformat()
@@ -229,9 +349,7 @@ def download_bulk_ohlcv(
 
 def fetch_usd_normalized_quotes(tickers: list[str]) -> tuple[dict[str, float], float]:
     """
-    Fetches latest Close prices and normalizes all non-.NS/.BO tickers into USD
-    (converting CAD, GBP/GBp, or EUR quotes automatically so dual-listed stocks
-    like AYA never compare CAD prices against a USD entry price).
+    Fetches latest Close prices and normalizes all non-.NS/.BO tickers into USD.
     """
     clean_syms = list(dict.fromkeys([t.strip().upper() for t in tickers if t.strip()]))
     fx_pairs = ["USDINR=X", "CADUSD=X", "GBPUSD=X", "EURUSD=X"]
@@ -372,7 +490,6 @@ def fetch_ticker_catalysts(target_tickers: list[str]) -> dict:
 
 
 def _default_schedule(sleeve_horizon: str, base_date: datetime | None = None) -> tuple[str, str]:
-    """Returns (next_review_date, target_exit_date) ISO strings for Short-Term vs Core holdings."""
     dt = (base_date or datetime.now()).date()
     if sleeve_horizon == "CORE_LONG":
         return (dt + timedelta(days=30)).isoformat(), ""
@@ -380,10 +497,6 @@ def _default_schedule(sleeve_horizon: str, base_date: datetime | None = None) ->
 
 
 def _sanitize_trade_date(raw_date: str | None) -> tuple[str, bool]:
-    """
-    Validates a parsed trade date. Rejects hallucinated pre-2025 or future dates.
-    Returns (iso_date_str, is_explicit_verified_date).
-    """
     today_date = datetime.now().date()
     today_iso = today_date.isoformat()
     s = str(raw_date or "").strip()[:10]
@@ -398,7 +511,6 @@ def _sanitize_trade_date(raw_date: str | None) -> tuple[str, bool]:
 
 
 def _ensure_initial_lot(conn: sqlite3.Connection, row_id: int) -> None:
-    """Backfills a Lot #1 row if an existing INVESTED position predates the trade_lots table."""
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM trade_lots WHERE watchlist_id = ?", (int(row_id),))
     if int(cur.fetchone()[0] or 0) > 0:
@@ -441,7 +553,6 @@ def _ensure_initial_lot(conn: sqlite3.Connection, row_id: int) -> None:
 
 
 def get_position_lots(conn: sqlite3.Connection, watchlist_id: int) -> list[dict]:
-    """Returns all open lots for a position ordered oldest-first."""
     migrate_watchlist_schema(conn)
     _ensure_initial_lot(conn, watchlist_id)
     cur = conn.cursor()
@@ -474,7 +585,6 @@ def get_fifo_ltcg_breakdown(
     is_india: bool,
     sleeve_raw: str = "SHORT_TERM",
 ) -> dict:
-    """Computes exact FIFO LTCG vs. STCG share counts and next unlock countdown across open lots."""
     migrate_watchlist_schema(conn)
     _ensure_initial_lot(conn, watchlist_id)
     target_days = 365 if is_india else 730
@@ -562,10 +672,6 @@ def add_to_watchlist(
     breakeven_pct: float = 0.24,
     added_date: str | None = None,
 ) -> int:
-    """
-    Inserts a new position or auto-merges into an existing open position with the same
-    (market, ticker, status) using weighted-average price/FX while recording an exact FIFO lot.
-    """
     migrate_watchlist_schema(conn)
     clean_mkt = market.strip().upper()
     clean_tkr = ticker.strip().upper()
@@ -762,10 +868,6 @@ def add_to_watchlist(
 
 
 def undo_last_lot(conn: sqlite3.Connection, watchlist_id: int) -> tuple[bool, str]:
-    """
-    Removes the most recently added open lot for a merged position and recalculates
-    weighted-average price, FX, total quantity, and earliest purchase date.
-    """
     migrate_watchlist_schema(conn)
     row_id = int(watchlist_id)
     _ensure_initial_lot(conn, row_id)
@@ -863,7 +965,6 @@ def edit_watchlist_position(
     notes: str,
     stop_price: float | None = None,
 ) -> None:
-    """Updates an existing position's fields in place (and syncs its lot record cleanly)."""
     migrate_watchlist_schema(conn)
     clean_mkt = market.strip().upper()
     raw_tkr = ticker.strip().upper()
@@ -961,10 +1062,6 @@ def reconcile_position_from_snapshot(
     trade_date: str = "",
     has_explicit_date: bool = False,
 ) -> tuple[str, str]:
-    """
-    Cross-verifies and updates an existing INVESTED position in-place against a verified
-    broker holdings snapshot without double-counting shares or clobbering verified dates.
-    """
     migrate_watchlist_schema(conn)
     clean_mkt = market.strip().upper()
     raw_tkr = ticker.strip().upper()
@@ -1069,13 +1166,6 @@ def reconcile_order_by_date(
     notes: str = "",
     has_explicit_date: bool = True,
 ) -> tuple[str, str]:
-    """
-    Cross-references a single executed BUY order receipt against existing trade_lots:
-    1. If a lot with the same qty + date (±1 day) exists -> updates exact price/FX in place.
-    2. If a placeholder lot from a Holdings snapshot exists with the same qty (or unverified date)
-       -> backfills the true order date & exact execution price onto that lot without duplicating shares.
-    3. Otherwise -> adds as a new FIFO lot and recalculates weighted average.
-    """
     migrate_watchlist_schema(conn)
     clean_mkt = market.strip().upper()
     raw_tkr = ticker.strip().upper()
@@ -1188,7 +1278,6 @@ def promote_to_invested(
     breakeven_pct: float,
     buy_date: str | None = None,
 ) -> None:
-    """Moves a WATCHING candidate into active INVESTED status and creates its Lot #1."""
     migrate_watchlist_schema(conn)
     next_rev, target_exit = _default_schedule(sleeve_horizon)
     today_str = (buy_date or datetime.now().strftime("%Y-%m-%d"))[:10]
@@ -1269,10 +1358,10 @@ def close_watchlist_position(
     sell_qty: float | None = None,
     exit_date: str | None = None,
 ) -> float:
-
     """
     Logs a full or partial FIFO exit, deducts oldest lots first, computes realized P&L in INR,
-    and either marks the position CLOSED or leaves remaining lots INVESTED.
+    and either marks the position CLOSED (treating rounding dust <=0.001 or <=0.2% as a full close)
+    or leaves remaining lots INVESTED.
     """
     migrate_watchlist_schema(conn)
     row_id_int = int(row_id)
@@ -1299,8 +1388,13 @@ def close_watchlist_position(
     san_exit, ok_exit = _sanitize_trade_date(exit_date)
     today_str = san_exit if (exit_date and ok_exit) else datetime.now().strftime("%Y-%m-%d")
 
-
     qty_to_sell = total_sh_f if (sell_qty is None or float(sell_qty) <= 0) else min(total_sh_f, float(sell_qty))
+
+    rem_after = max(0.0, total_sh_f - qty_to_sell)
+    dust_tol = max(0.001, total_sh_f * 0.002)
+    is_partial = rem_after > dust_tol
+    if not is_partial:
+        qty_to_sell = total_sh_f
 
     cur.execute(
         """
@@ -1342,9 +1436,9 @@ def close_watchlist_position(
         realized_inr = (ex_px * qty_to_sell * ex_fx) - (float(e_px or 0.0) * qty_to_sell * e_fx_eff)
 
     realized_inr = round(realized_inr, 2)
-    is_partial = (total_sh_f - qty_to_sell) > 1e-6
 
     if not is_partial:
+        cur.execute("UPDATE trade_lots SET remaining_qty = 0.0 WHERE watchlist_id = ?", (row_id_int,))
         merged_note = f"{old_notes or ''} | Closed {today_str} ({','.join(consumed_desc)}): {close_note}".strip(" |")
         cur.execute(
             """
@@ -1434,7 +1528,6 @@ def close_watchlist_position(
 
 
 def snooze_watchlist_review(conn: sqlite3.Connection, row_id: int, days: int | str = 7) -> None:
-    """Clears active alert banner and pushes next_review_date forward."""
     migrate_watchlist_schema(conn)
     if isinstance(days, str):
         days = 30 if days.strip().upper() == "CORE_LONG" else 7
@@ -1481,7 +1574,6 @@ def update_watchlist_check(
     alert_message: str,
     checked_at: str | None = None,
 ) -> None:
-    """Persists peak price, alert status/message, and last_checked timestamp during monitor audits."""
     migrate_watchlist_schema(conn)
     ts = checked_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
@@ -1504,7 +1596,6 @@ def get_watchlist(conn: sqlite3.Connection) -> pd.DataFrame:
 
 
 def _format_mobile_html(raw_text: str) -> str:
-    """Converts LLM markdown (**bold**, ### headers, `code`) into crisp Telegram HTML."""
     import html
     escaped = html.escape(raw_text)
     escaped = re.sub(r"^#{1,4}\s*(.+)$", r"\n<b>📌 \1</b>", escaped, flags=re.MULTILINE)
@@ -1516,7 +1607,6 @@ def _format_mobile_html(raw_text: str) -> str:
 
 
 def _send_telegram_html_chunked(text: str, limit: int = 3800) -> None:
-    """Sends HTML-formatted reports to Telegram in clean newline-aligned chunks."""
     import requests
     from paths import ENV_FILE
     from llm_router import load_project_env
@@ -1555,7 +1645,6 @@ def _send_telegram_html_chunked(text: str, limit: int = 3800) -> None:
 
 
 def _send_discord_markdown_chunked(html_text: str, limit: int = 1900) -> None:
-    """Converts Telegram HTML cards into Discord Markdown and posts to your Discord channel."""
     import html
     import requests
     from paths import ENV_FILE
@@ -1599,7 +1688,6 @@ def _send_discord_markdown_chunked(html_text: str, limit: int = 1900) -> None:
 
 
 def _dispatch_html(html_text: str, targets: set[str]) -> None:
-    """Routes a formatted message to Telegram, Discord, or both."""
     if not targets or "telegram" in targets:
         _send_telegram_html_chunked(html_text)
     if "discord" in targets:
@@ -1607,15 +1695,6 @@ def _dispatch_html(html_text: str, targets: set[str]) -> None:
 
 
 def _coalesce_offline_queue(rows: list[dict]) -> tuple[list[dict], int]:
-    """
-    Self-governing queue optimizer:
-    - If PC is active (single item), bypasses deduplication so manual refreshes always run.
-    - If items piled up while PC was offline (>1 item):
-      * Deduplicates repeated read/audit queries (PORTFOLIO_QUERY, FORCE_AUDIT, RUN_MONITOR) to 1 run per channel.
-      * Preserves 100% of SCREENSHOT_BUNDLE items (each screenshot holds unique order/lot data).
-      * Preserves all distinct mutations in order, collapsing identical back-to-back edits on the same ticker.
-    Returns (filtered_rows, dropped_duplicate_count).
-    """
     if len(rows) <= 1:
         return rows, 0
 
@@ -1631,7 +1710,7 @@ def _coalesce_offline_queue(rows: list[dict]) -> tuple[list[dict], int]:
 
         if ev_type == "SCREENSHOT_BUNDLE":
             kept.append(row)
-        elif ev_type in ("PORTFOLIO_QUERY", "FORCE_AUDIT", "RUN_MONITOR"):
+        elif ev_type in ("PORTFOLIO_QUERY", "FORCE_AUDIT", "RUN_MONITOR", "TAX_QUERY", "HISTORY_QUERY", "LIMIT_QUERY"):
             norm_type = "FORCE_AUDIT" if ev_type in ("FORCE_AUDIT", "RUN_MONITOR") else ev_type
             key = f"{norm_type}:{ch}"
             if key in seen_singleton_types:
@@ -1656,6 +1735,7 @@ def _coalesce_offline_queue(rows: list[dict]) -> tuple[list[dict], int]:
     kept.reverse()
     return kept, dropped
 
+
 def format_indmoney_stop_card(
     ticker: str,
     shares: float,
@@ -1664,10 +1744,6 @@ def format_indmoney_stop_card(
     is_in: bool,
     buffers: tuple[float, ...] = (0.05, 0.08, 0.10),
 ) -> str:
-    """
-    Computes manual trailing stop levels and whole-share vs. fractional split
-    for INDmoney US orders (where 3-month Stop-Market orders typically require whole shares).
-    """
     unit = "₹" if is_in else "$"
     cost = avg_price * shares
     ret_pct = ((live_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
@@ -1696,12 +1772,210 @@ def format_indmoney_stop_card(
     return "\n".join(lines)
 
 
+def _mobile_regime_summary(capital_inr: float, spot_fx: float, fx_markup_pct: float = 0.85) -> str:
+    """Compact mobile version of app.py's cross-market ROI optimizer."""
+    proxies = {
+        "US Tech (QQQ)": ("QQQ", "US"),
+        "US Broad (SPY)": ("SPY", "US"),
+        "India (NIFTY 50)": ("^NSEI", "IN"),
+        "UCITS (IWDA.L)": ("IWDA.L", "UCITS"),
+        "Gold (GLD)": ("GLD", "GOLD"),
+    }
+    try:
+        df = yf.download(
+            tickers=[v[0] for v in proxies.values()],
+            period="7mo",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=True,
+            threads=True,
+            progress=False,
+        )
+    except Exception:
+        return ""
+    if df.empty or not isinstance(df.columns, pd.MultiIndex):
+        return ""
+    avail = set(df.columns.get_level_values(0))
+    stats = []
+    for label, (sym, sl) in proxies.items():
+        if sym not in avail:
+            continue
+        close = df[sym]["Close"].dropna()
+        if len(close) < 30:
+            continue
+        r1m = ((close.iloc[-1] / close.iloc[-21]) - 1.0) * 100.0 if len(close) >= 22 else 0.0
+        r6m = ((close.iloc[-1] / close.iloc[max(0, len(close) - 126)]) - 1.0) * 100.0
+        vol = float(close.pct_change().dropna().std() * (252 ** 0.5) * 100.0)
+        stats.append((label, sl, r1m, r6m, r1m - vol * 0.10, r6m - vol * 0.25))
+    if not stats:
+        return ""
+    best_st = max(stats, key=lambda x: x[4])
+    best_lt = max(stats, key=lambda x: x[5])
+    return (
+        "🧭 <b>Where to Invest Right Now (Cross-Market)</b>\n"
+        f"• <b>Short-Term Leader (1–6w):</b> {best_st[0]} (<code>{best_st[2]:+.1f}%</code> 1M)\n"
+        f"• <b>Long-Term Leader (1–3y+):</b> {best_lt[0]} (<code>{best_lt[3]:+.1f}%</code> 6M)"
+    )
+
+
+def run_headless_market_scan(
+    scan_mode: str = "all_global",
+    capital_inr: float = 5000.0,
+    engine: str = "python",
+    top_n: int = 10,
+    strict_liquidity: bool = True,
+    fx_markup_pct: float = 0.85,
+) -> str:
+    """Headless mobile version of app.py's market scanner with Python Top 10 or Multi-AI Council Top 3."""
+    import yaml
+    from paths import CONFIG_DIR
+    from universe_us import get_us_universe, get_us_name_map
+    from universe_in import get_in_universe, get_in_name_map, get_in_etf_universe, get_in_etf_name_map
+    from features import extract_features
+    from scorer import score_stock, rank_all_stocks
+
+    mode_labels = {
+        "all_global": "Global (US + India NSE)",
+        "us_all": "All US Stocks",
+        "us_tech": "US Tech / Nasdaq",
+        "india_nse": "India NSE",
+        "all_indmoney": "Full INDmoney Catalog",
+        "all_etfs": "All ETFs & Bundles",
+    }
+    clean_mode = scan_mode if scan_mode in mode_labels else "all_global"
+    use_ai_council = str(engine).lower() in ("ai", "ai_council", "council", "multipass")
+    weights_cfg = yaml.safe_load((CONFIG_DIR / "weights.yaml").read_text(encoding="utf-8"))
+    conn = init_db()
+
+    def _scan_one(sub_mode: str) -> tuple[list[dict], float, dict[str, str]]:
+        is_in = sub_mode == "india_nse"
+        is_etf = sub_mode == "all_etfs"
+        cfg_p = CONFIG_DIR / "markets" / ("in.yaml" if is_in else "us.yaml")
+        m_cfg = yaml.safe_load(cfg_p.read_text(encoding="utf-8"))
+        if is_in:
+            tkrs = get_in_universe(max_tickers=0)
+            min_px = float(m_cfg.get("universe", {}).get("min_price_inr", 50.0))
+            n_map = get_in_name_map()
+        elif is_etf:
+            tkrs = list(dict.fromkeys(get_us_universe(mode="all_etfs", max_tickers=0) + get_in_etf_universe(max_tickers=0)))
+            min_px = 5.0 if strict_liquidity else 2.0
+            n_map = {**get_us_name_map("all_etfs"), **get_in_etf_name_map()}
+        else:
+            tkrs = get_us_universe(mode=sub_mode, max_tickers=0)
+            min_px = 2.0
+            n_map = get_us_name_map(sub_mode)
+
+        min_vol = (25_000.0 if is_etf else 100_000.0) if strict_liquidity else (2_000.0 if is_etf else 15_000.0)
+        bundle = download_bulk_ohlcv(tkrs, m_cfg["benchmark"], "USDINR=X")
+        feat = extract_features(bundle["history"], tkrs, m_cfg["benchmark"], min_price_usd=min_px, min_avg_vol=min_vol)
+
+        prelim = []
+        for sym, f_data in feat["stocks"].items():
+            sc, _, _ = score_stock(sym, f_data, {}, weights_cfg)
+            prelim.append((sc, f_data["rel_strength_pct"], sym))
+        prelim.sort(reverse=True)
+        pool = [sym for _, _, sym in prelim[: max(top_n + 8, 20)]]
+
+        meta = fetch_ticker_catalysts(pool)
+        top_feat = {"benchmark_chg": feat["benchmark_chg"], "stocks": {s: feat["stocks"][s] for s in pool}}
+        ranked = rank_all_stocks(conn, "ETF" if is_etf else m_cfg["market"], top_feat, meta, weights_cfg, {})
+        for r in ranked:
+            f_i = feat["stocks"].get(r["ticker"], {})
+            r["atr_14"] = f_i.get("atr_14", round(float(r["price_usd"]) * 0.025, 2))
+            r["atr_pct"] = f_i.get("atr_pct", 2.5)
+        return ranked, float(bundle.get("fx_rate") or 92.98), n_map
+
+    if clean_mode == "all_global":
+        us_r, fx_spot, us_names = _scan_one("us_all")
+        in_r, _, in_names = _scan_one("india_nse")
+        ranked_all = sorted(us_r + in_r, key=lambda x: (x["score"], x["rel_strength_pct"]), reverse=True)[:15]
+        name_map = {**us_names, **in_names}
+    else:
+        ranked_all, fx_spot, name_map = _scan_one(clean_mode)
+        ranked_all = ranked_all[:15]
+
+    conn.close()
+    if not ranked_all:
+        return f"⚠️ <b>Market Scan ({mode_labels[clean_mode]}):</b> No liquid candidates matched."
+
+    eff_fx = round(fx_spot * (1.0 + fx_markup_pct / 100.0), 2)
+    eng_tag = "Multi-AI Council (Top 3 Deep Dive)" if use_ai_council else "Python Quant (Top 10)"
+    lines = [
+        f"📡 <b>Market Scan: {mode_labels[clean_mode]}</b>",
+        f"⚙️ Engine: <b>{eng_tag}</b> • Capital: <code>₹{capital_inr:,.0f}</code> • Eff. FX: <code>₹{eff_fx:.2f}</code>\n",
+    ]
+
+    regime_block = _mobile_regime_summary(capital_inr, fx_spot, fx_markup_pct)
+    if regime_block:
+        lines.append(regime_block + "\n")
+
+    if use_ai_council:
+        try:
+            from llm_router import OmniLLMRouter
+            from consensus_engine import run_multipass_consensus
+
+            router = OmniLLMRouter(mode="free_first")
+            pmap = router.get_provider_models_map(mode="free_first")
+            enabled = list(pmap.keys())
+            pinned = {p: router.pick_cost_safe_default(mods) for p, mods in pmap.items()}
+            cands = []
+            for r in ranked_all[:12]:
+                sym = str(r["ticker"]).replace(".NS", "")
+                cands.append({**r, "DisplayTicker": sym, "Company": name_map.get(sym, sym)})
+
+            mp_out = run_multipass_consensus(
+                router=router,
+                enabled_providers=enabled,
+                pinned_models=pinned,
+                candidates=cands,
+                market_label=mode_labels[clean_mode],
+                capital_inr=capital_inr,
+                effective_fx=eff_fx,
+                is_india=(clean_mode == "india_nse"),
+                roi_guidance=regime_block,
+            )
+            if mp_out.get("ok") and mp_out.get("consensus_rows"):
+                lines.append("🧠 <b>AI Council Top 3 Picks (Cross-Checked)</b>")
+                for row in mp_out["consensus_rows"][:3]:
+                    sym = row["ticker"]
+                    comp = name_map.get(sym, sym)
+                    lines.append(
+                        f"<b>#{int(row['Consensus Rank'])} {comp} ({sym})</b> — "
+                        f"<code>{row['Consensus Score']:.1f}</code> • <i>{row['Agreement']}</i>\n"
+                        f"  ↳ <b>Why:</b> {row.get('Consensus Thesis', '')}\n"
+                        f"  ⚠️ <b>Risk:</b> {row.get('Key Risk Flag', '')}"
+                    )
+                if mp_out.get("chair_summary"):
+                    lines.append("\n" + _format_mobile_html(mp_out["chair_summary"][:900]) + "\n")
+            else:
+                lines.append(f"⚠️ <i>AI Council fallback ({mp_out.get('error', 'unavailable')}) — showing Python Quant Top 10:</i>\n")
+        except Exception as exc:
+            lines.append(f"⚠️ <i>AI Council skipped ({exc}) — showing Python Quant Top 10:</i>\n")
+
+    show_n = 10 if not use_ai_council else 5
+    lines.append(f"📊 <b>Python Quant Top {min(show_n, len(ranked_all))}</b>")
+    for i, r in enumerate(ranked_all[:show_n], start=1):
+        raw_t = str(r["ticker"])
+        sym = raw_t.replace(".NS", "")
+        comp = name_map.get(sym, sym)
+        is_in = raw_t.endswith(".NS")
+        px = float(r["price_usd"])
+        unit = "₹" if is_in else "$"
+        if is_in:
+            qty = int(capital_inr // px) if px > 0 else 0
+            alloc_str = f"<code>{qty}</code> sh (NSE)"
+        else:
+            usd_cap = capital_inr / max(1.0, eff_fx)
+            qty = round(usd_cap / px, 4) if px > 0 else 0.0
+            alloc_str = f"<code>{qty:.4f}</code> sh (~${usd_cap:,.2f})"
+        lines.append(
+            f"<b>#{i} {comp} ({sym})</b> — <code>{r['score']}/100</code> ({r['tier']})\n"
+            f"  {unit}{px:.2f} • Day {r['day_chg_pct']:+.2f}% • Vol {r['rel_vol']}x • {alloc_str}"
+        )
+    return "\n".join(lines)
+
+
 def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
-    """
-    Pulls pending events from Supabase `portfolio_inbox`, auto-coalesces offline duplicate
-    piles (while keeping every screenshot), executes locally against `triage_history.db`,
-    routes replies back to Telegram/Discord, and immediately deletes all pulled rows from Supabase.
-    """
     import requests
     from paths import ENV_FILE
     from llm_router import OmniLLMRouter, load_project_env
@@ -1742,7 +2016,6 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
     if not raw_rows:
         return []
 
-    # Purge ALL fetched IDs from Supabase immediately so zero portfolio data lingers in the cloud
     all_fetched_ids = [int(r["id"]) for r in raw_rows]
     try:
         id_list = ",".join(str(i) for i in all_fetched_ids)
@@ -1763,12 +2036,15 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
 
     run_audit_targets: set[str] = set()
     portfolio_targets: set[str] = set()
+    tax_targets: set[str] = set()
+    history_targets: set[str] = set()
+    limits_targets: set[str] = set()
+    scan_requests: list[tuple[str, str, float, str]] = []
 
     wl_pre = get_watchlist(conn)
     syms_pre = wl_pre[wl_pre["status"].isin(["WATCHING", "INVESTED"])]["ticker"].tolist() if not wl_pre.empty else []
     _, spot_fx = fetch_usd_normalized_quotes(syms_pre)
 
-    # Normalize broker display aliases (e.g., INDmoney's "USPY (LSE)" -> Yahoo Finance's "ISPY.L")
     ticker_aliases: dict[str, str] = {
         "USPY": "ISPY.L",
         "USPY (LSE)": "ISPY.L",
@@ -1793,6 +2069,39 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
             elif ev_type in ("RUN_MONITOR", "FORCE_AUDIT"):
                 run_audit_targets.add(reply_ch)
 
+            elif ev_type == "TAX_QUERY":
+                tax_targets.add(reply_ch)
+
+            elif ev_type == "HISTORY_QUERY":
+                history_targets.add(reply_ch)
+
+            elif ev_type == "LIMIT_QUERY":
+                limits_targets.add(reply_ch)
+
+            elif ev_type == "SCAN_MARKET":
+                s_mode = str(payload.get("mode") or "all_global").strip().lower()
+                s_amt = float(payload.get("amount_inr") or 5000.0)
+                s_eng = str(payload.get("engine") or "python").strip().lower()
+                scan_requests.append((reply_ch, s_mode, s_amt, s_eng))
+
+            elif ev_type == "LIMIT_ADD":
+                lid = add_limiter(
+                    conn,
+                    ticker=str(payload.get("ticker") or ""),
+                    trigger_price=float(payload.get("trigger_price") or 0.0),
+                    limit_price=float(payload["limit_price"]) if payload.get("limit_price") else None,
+                    shares=float(payload["shares"]) if payload.get("shares") else None,
+                    start_date=payload.get("start_date"),
+                    end_date=payload.get("end_date"),
+                    days=int(payload.get("days") or 90),
+                    notes=str(payload.get("notes") or ""),
+                )
+                _log(f"🛡️ Logged Limiter #{lid} for <b>{str(payload.get('ticker')).upper()}</b> (trigger {payload.get('trigger_price')})")
+
+            elif ev_type == "LIMIT_CANCEL":
+                n_canc = cancel_limiter(conn, str(payload.get("target") or ""))
+                _log(f"🧹 Cancelled <b>{n_canc}</b> active limiter(s) for <code>{payload.get('target')}</code>")
+
             elif ev_type == "WIPE_PORTFOLIO":
                 cur = conn.cursor()
                 cur.execute(
@@ -1805,7 +2114,7 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
             elif ev_type == "SCREENSHOT_BUNDLE":
                 doc_type = str(payload.get("doc_type") or "ORDER").upper()
                 for it in payload.get("items") or []:
-                    tkr = str(it.get("ticker") or "").strip().upper().replace(".NS", "")
+                    tkr = str(it.get("ticker") or "").strip().upper().replace(".NS", "").replace(".BO", "")
                     if not tkr:
                         continue
                     tkr = ticker_aliases.get(tkr, tkr)
@@ -1831,18 +2140,93 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
                             breakeven_pct=0.24 if is_in else 2.30, added_date=dt_str,
                         )
                         _log(f"⏳ Queued pending <b>{db_tkr}</b> ({shares:g} @ {avg_px:.2f}) to Watchlist")
+
                     elif str(it.get("side") or "").upper() == "SELL":
-                     wl_s = get_watchlist(conn)
-                     cand = wl_s[(wl_s["status"] == "INVESTED") & (wl_s["ticker"].str.upper() == db_tkr)] if not wl_s.empty else wl_s
-                     if not cand.empty:
-                         tid_s = int(cand.iloc[0]["id"])
-                         pnl_s = close_watchlist_position(
-                             conn, tid_s, exit_price=avg_px, exit_fx=eff_fx,
-                             close_note=f"Sold via screenshot ({dt_str})", sell_qty=shares,
-                         )
-                         _log(f"🚪 Screenshot SELL <b>{tkr}</b> ({shares:g} @ {avg_px:.2f}) → <b>₹{pnl_s:+,.0f}</b>")
-                     else:
-                         _log(f"⚠️ Screenshot SELL for <b>{tkr}</b> skipped (no open INVESTED row)")
+                        wl_s = get_watchlist(conn)
+                        clean_sell_sym = tkr.replace(".NS", "").replace(".BO", "").upper()
+                        cand = (
+                            wl_s[
+                                (wl_s["status"] == "INVESTED")
+                                & (
+                                    wl_s["ticker"]
+                                    .str.replace(".NS", "", regex=False)
+                                    .str.replace(".BO", "", regex=False)
+                                    .str.upper()
+                                    == clean_sell_sym
+                                )
+                            ]
+                            if not wl_s.empty
+                            else wl_s
+                        )
+                        if not cand.empty:
+                            tid_s = int(cand.iloc[0]["id"])
+                            pnl_s = close_watchlist_position(
+                                conn, tid_s, exit_price=avg_px, exit_fx=eff_fx,
+                                close_note=f"Sold via screenshot ({dt_str})",
+                                sell_qty=shares,
+                                exit_date=dt_str if has_explicit_dt else None,
+                            )
+                            unit_s = "₹" if is_in else "$"
+                            _log(
+                                f"🚪 Screenshot SELL <b>{clean_sell_sym}</b> ({shares:g} @ {unit_s}{avg_px:.2f} on {dt_str}) "
+                                f"→ Realized P&amp;L: <b>₹{pnl_s:+,.0f}</b>"
+                            )
+                        else:
+                            closed_cand = (
+                                wl_s[
+                                    (wl_s["status"] == "CLOSED")
+                                    & (
+                                        wl_s["ticker"]
+                                        .str.replace(".NS", "", regex=False)
+                                        .str.replace(".BO", "", regex=False)
+                                        .str.upper()
+                                        == clean_sell_sym
+                                    )
+                                ]
+                                if not wl_s.empty
+                                else wl_s
+                            )
+                            if not closed_cand.empty:
+                                c_row = closed_cand.iloc[0]
+                                cid = int(c_row["id"])
+                                e_px = float(c_row["entry_price"] or 0.0)
+                                e_fx = 1.0 if is_in else max(1.0, float(c_row["entry_fx"] or eff_fx))
+                                new_pnl = round((avg_px * shares * eff_fx) - (e_px * shares * e_fx), 2)
+                                new_exit_dt = dt_str if has_explicit_dt else str(c_row["exit_date"])[:10]
+                                conn.execute(
+                                    """
+                                    UPDATE watchlist
+                                    SET exit_price = ?, exit_fx = ?, exit_date = ?,
+                                        realized_pnl_inr = ?,
+                                        notes = COALESCE(notes, '') || ?
+                                    WHERE id = ?
+                                    """,
+                                    (
+                                        round(avg_px, 4),
+                                        round(eff_fx, 4),
+                                        new_exit_dt,
+                                        new_pnl,
+                                        f" | Recalibrated from sell screenshot ({new_exit_dt})",
+                                        cid,
+                                    ),
+                                )
+                                conn.commit()
+                                unit_s = "₹" if is_in else "$"
+                                _log(
+                                    f"🔄 Recalibrated CLOSED <b>{clean_sell_sym}</b> ({shares:g} @ {unit_s}{avg_px:.2f} on {new_exit_dt}) "
+                                    f"→ Realized P&amp;L: <b>₹{new_pnl:+,.0f}</b>"
+                                )
+                            else:
+                                _log(f"⚠️ Screenshot SELL for <b>{clean_sell_sym}</b> skipped (no open or closed row found)")
+
+                        init_limiters_table(conn)
+                        stale_lims = conn.execute(
+                            "SELECT id, trigger_price, end_date FROM active_limiters WHERE UPPER(REPLACE(ticker, '.NS', '')) = ? AND status = 'ACTIVE'",
+                            (clean_sell_sym,),
+                        ).fetchall()
+                        if stale_lims:
+                            end_s = stale_lims[0][2]
+                            _log(f"⚠️ <b>Reminder:</b> Cancel active Stop-Limit on INDmoney for <b>{clean_sell_sym}</b> (noted until {end_s}), then send <code>/cancellimit {clean_sell_sym}</code>")
 
                     elif doc_type == "HOLDINGS":
                         _, msg = reconcile_position_from_snapshot(
@@ -1924,6 +2308,8 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
                         ex_px = float(payload["exit_price"]) if payload.get("exit_price") else live_px
                         raw_sh = payload.get("shares")
                         sell_q = float(raw_sh) if (raw_sh is not None and float(raw_sh) > 0) else float(target["shares"])
+                        raw_dt = payload.get("sell_date")
+                        sell_dt_clean, has_dt = _sanitize_trade_date(raw_dt) if raw_dt else ("", False)
                         pnl = close_watchlist_position(
                             conn,
                             tid,
@@ -1931,13 +2317,23 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
                             exit_fx=1.0 if is_in_t else fresh_fx_sell,
                             close_note="Sold via cloud inbox (auto-recalibrated)",
                             sell_qty=sell_q,
+                            exit_date=sell_dt_clean if has_dt else None,
                         )
                         unit_s = "₹" if is_in_t else "$"
                         px_src = "exact" if payload.get("exit_price") else "live quote"
+                        dt_tag = f" on {sell_dt_clean}" if has_dt else ""
                         _log(
-                            f"🚪 Sold <b>{disp_sym}</b> ({sell_q:g} @ {unit_s}{ex_px:.2f}, {px_src}) "
+                            f"🚪 Sold <b>{disp_sym}</b> ({sell_q:g} @ {unit_s}{ex_px:.2f}, {px_src}{dt_tag}) "
                             f"→ Realized P&amp;L: <b>₹{pnl:+,.0f}</b>"
                         )
+                        init_limiters_table(conn)
+                        stale_lims = conn.execute(
+                            "SELECT id, trigger_price, end_date FROM active_limiters WHERE UPPER(REPLACE(ticker, '.NS', '')) = ? AND status = 'ACTIVE'",
+                            (disp_sym.upper(),),
+                        ).fetchall()
+                        if stale_lims:
+                            end_s = stale_lims[0][2]
+                            _log(f"⚠️ <b>Reminder:</b> Cancel active Stop-Limit on INDmoney for <b>{disp_sym}</b> (noted until {end_s}), then send <code>/cancellimit {disp_sym}</code>")
 
                 elif sym_q:
                     _log(f"⚠️ Could not find active position matching <b>{sym_q}</b>")
@@ -1956,7 +2352,6 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
             return f"{comp_s} ({sym_s})"
         return sym_s
 
-    # 1. Clean Mobile Card Snapshot (/portfolio) — Company Names + US/IN Subtotals
     if portfolio_targets:
         wl_now = get_watchlist(conn)
         open_now = wl_now[wl_now["status"].isin(["WATCHING", "INVESTED"])] if not wl_now.empty else wl_now
@@ -2009,7 +2404,6 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
             )
             _dispatch_html("\n".join(lines), portfolio_targets)
 
-    # 2. Clean Mobile Card Full Audit & Rotation Strategist (/audit or /check)
     if run_audit_targets:
         try:
             from monitor_check import run_portfolio_monitor
@@ -2064,6 +2458,92 @@ def drain_supabase_inbox(conn: sqlite3.Connection | None = None) -> list[str]:
                     )
         except Exception as exc:
             _dispatch_html(f"⚠️ <b>Audit engine failed:</b> <code>{exc}</code>", run_audit_targets)
+
+    if tax_targets:
+        wl_now = get_watchlist(conn)
+        today = datetime.now().date()
+        fy_start = f"{today.year if today.month >= 4 else today.year - 1}-04-01"
+        closed_fy = wl_now[(wl_now["status"] == "CLOSED") & (wl_now["exit_date"].astype(str) >= fy_start)] if not wl_now.empty else wl_now
+        stcg_inr = ltcg_inr = 0.0
+        if not closed_fy.empty:
+            for _, cr in closed_fy.iterrows():
+                is_in_c = str(cr["market"]) == "IN" or str(cr["ticker"]).endswith(".NS")
+                pnl_c = float(cr["realized_pnl_inr"] or 0.0)
+                try:
+                    d_held = (datetime.fromisoformat(str(cr["exit_date"])[:10]).date() - datetime.fromisoformat(str(cr["added_date"])[:10]).date()).days
+                except Exception:
+                    d_held = 0
+                if d_held >= (365 if is_in_c else 730):
+                    ltcg_inr += pnl_c
+                else:
+                    stcg_inr += pnl_c
+        lines_t = [
+            f"🧾 <b>FY Tax Summary</b> (since <code>{fy_start}</code>)",
+            f"• Realized STCG: <code>₹{stcg_inr:+,.0f}</code>",
+            f"• Realized LTCG: <code>₹{ltcg_inr:+,.0f}</code>\n",
+            "<b>Open Holding Windows:</b>",
+        ]
+        open_inv = wl_now[wl_now["status"] == "INVESTED"] if not wl_now.empty else wl_now
+        if open_inv.empty:
+            lines_t.append("• None")
+        else:
+            for _, ir in open_inv.iterrows():
+                is_in_i = str(ir["market"]) == "IN" or str(ir["ticker"]).endswith(".NS")
+                b_info = get_fifo_ltcg_breakdown(conn, int(ir["id"]), is_in_i, str(ir["sleeve_horizon"]))
+                lines_t.append(f"• <b>{str(ir['ticker']).replace('.NS', '')}</b>: {b_info['status_text']}")
+        _dispatch_html("\n".join(lines_t), tax_targets)
+
+    if history_targets:
+        wl_now = get_watchlist(conn)
+        closed_df = wl_now[wl_now["status"] == "CLOSED"].head(10) if not wl_now.empty else wl_now
+        if closed_df.empty:
+            _dispatch_html("📜 No closed trades logged yet.", history_targets)
+        else:
+            h_lines = ["📜 <b>Last 10 Closed Trades</b>\n"]
+            for _, cr in closed_df.iterrows():
+                pnl_v = float(cr["realized_pnl_inr"] or 0.0)
+                is_in_c = str(cr["market"]) == "IN" or str(cr["ticker"]).endswith(".NS")
+                unit_c = "₹" if is_in_c else "$"
+                icon_c = "🟢" if pnl_v >= 0 else "🔻"
+                h_lines.append(
+                    f"{icon_c} <b>{str(cr['ticker']).replace('.NS', '')}</b> ({str(cr['exit_date'])[:10]})\n"
+                    f"    <code>{float(cr['shares'] or 0):g}</code> sh: {unit_c}{float(cr['entry_price'] or 0):.2f} → {unit_c}{float(cr['exit_price'] or 0):.2f} (<b>₹{pnl_v:+,.0f}</b>)"
+                )
+            _dispatch_html("\n".join(h_lines), history_targets)
+
+    if limits_targets:
+        lims = get_active_limiters(conn)
+        if not lims:
+            _dispatch_html("✅ No active GTC sell limiters noted.", limits_targets)
+        else:
+            l_lines = ["🛡️ <b>Active Sell Limiters (GTC / 3-Month)</b>\n"]
+            for lm in lims:
+                unit_l = "₹" if lm["market"] == "IN" else "$"
+                px_txt = f"trig <code>{unit_l}{lm['trigger_price']:.2f}</code>"
+                if lm["limit_price"]:
+                    px_txt += f" / lim <code>{unit_l}{lm['limit_price']:.2f}</code>"
+                sh_txt = f" • <code>{lm['shares']:g}</code> sh" if lm["shares"] else ""
+                l_lines.append(
+                    f"• <b>#{lm['id']} {lm['ticker'].replace('.NS', '')}</b>{sh_txt} — {px_txt}\n"
+                    f"  Valid: <code>{lm['start_date']}</code> → <code>{lm['end_date']}</code>"
+                )
+            _dispatch_html("\n".join(l_lines), limits_targets)
+
+    for req_ch, req_mode, req_amt, req_eng in scan_requests:
+        try:
+            _dispatch_html(
+                f"⏳ <b>Running remote market scan</b> (<code>{req_mode}</code> • <code>{req_eng}</code> • <code>₹{req_amt:,.0f}</code>)...",
+                {req_ch},
+            )
+            scan_html = run_headless_market_scan(
+                scan_mode=req_mode,
+                capital_inr=req_amt,
+                engine=req_eng,
+                top_n=10,
+            )
+            _dispatch_html(scan_html, {req_ch})
+        except Exception as exc:
+            _dispatch_html(f"⚠️ <b>Market scan failed:</b> <code>{exc}</code>", {req_ch})
 
     if own_conn:
         conn.close()
